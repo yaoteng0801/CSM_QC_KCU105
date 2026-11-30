@@ -29,11 +29,10 @@ vivado -mode batch -nojournal -nolog -source tcl/program_kcu105.tcl
 
 ### 2. Install and start the software
 
-On Windows, install [Npcap](https://npcap.com) and Python 3.11, then in PowerShell:
+On Windows, double-click `GUI_DAQ\setup_new_pc.bat`. It installs what is missing (Python 3.11,
+the Visual C++ runtime, Npcap) and sets up the Python environment. Then start the GUI from `GUI_DAQ`:
 
 ```powershell
-cd GUI_DAQ
-powershell -ExecutionPolicy Bypass -File .\install_windows.ps1
 .\.venv\Scripts\python.exe GUI_DAQ_init.py
 ```
 

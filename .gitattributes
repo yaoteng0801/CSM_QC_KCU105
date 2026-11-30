@@ -2,3 +2,4 @@
 *.bit binary
 *.ltx binary
 *.pyd binary
+*.bat text eol=crlf

@@ -93,14 +93,17 @@ settings only" for the external-trigger editor and the FPGA ignores writes to
 
 ## Install and run
 
-1. Install **Npcap** from https://npcap.com (administrator). Legacy WinPcap 4.1
-   also works but is unmaintained. If you tick "Restrict Npcap driver's access
-   to Administrators only", start the GUI as administrator.
-2. In PowerShell:
+1. On a new PC, double-click **`setup_new_pc.bat`**. It checks for Python
+   3.11, the Visual C++ runtime and Npcap, downloads and installs what is
+   missing (each installer only if it is validly signed by its publisher), then
+   runs `install_windows.ps1`. A `.venv` copied from another PC is renamed and
+   rebuilt. `setup_new_pc.bat -CheckOnly` only reports. The free Npcap installer
+   cannot run unattended, so its window opens: keep the defaults. If you tick
+   "Restrict Npcap driver's access to Administrators only", start the GUI as
+   administrator.
+2. Start the GUI:
 
    ```powershell
-   cd GUI_DAQ
-   powershell -ExecutionPolicy Bypass -File .\install_windows.ps1
    .\.venv\Scripts\python.exe GUI_DAQ_init.py
    ```
 
