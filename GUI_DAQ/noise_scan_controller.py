@@ -304,6 +304,8 @@ class NoiseScanController(QtCore.QObject):
             acquisition_combo.setEnabled(not scanning)
         self.btn_stop.setEnabled(False if scanning else bool(self.backend and self.backend.is_running()))
         self.btn_noise_result.setEnabled(True)
+        self.tab.set_noise_scan_status_record_disabled(scanning)
+        self.tab._set_monitor_activity_lock("noise_scan", scanning)
 
     def _start_scan(
         self,

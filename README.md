@@ -33,7 +33,7 @@ On Windows, double-click `GUI_DAQ\setup_new_pc.bat`. It installs what is missing
 the Visual C++ runtime, Npcap) and sets up the Python environment. Then start the GUI from `GUI_DAQ`:
 
 ```powershell
-.\.venv\Scripts\python.exe GUI_DAQ_init.py
+.\.venv\Scripts\python.exe openWindow.py
 ```
 
 Compiled decoder and fitter modules for 64-bit Windows and Python 3.11 are included. More detail is

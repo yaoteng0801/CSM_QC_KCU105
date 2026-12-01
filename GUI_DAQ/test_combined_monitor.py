@@ -232,7 +232,7 @@ class CombinedMonitorTests(unittest.TestCase):
         self.assertTrue(self.controller.start_button.isEnabled())
 
     def test_main_window_close_waits_for_current_full_scan_and_csv(self):
-        from GUI_DAQ_init import StartQT5
+        from openWindow import StartQT5
         entered = threading.Event()
         real_scan = Worker_Monitor._scan
         def delayed_scan(worker, index):
@@ -241,7 +241,9 @@ class CombinedMonitorTests(unittest.TestCase):
             real_scan(worker, index)
         window = SimpleNamespace(ui=SimpleNamespace(tab_monitor_inst=self.controller), close=Mock())
         event = Mock()
-        with self.hardware(), patch.object(Worker_Monitor, '_scan', delayed_scan):
+        with self.hardware(), patch.object(Worker_Monitor, '_scan', delayed_scan), patch(
+            'openWindow.QtWidgets.QMessageBox.question', return_value=QtWidgets.QMessageBox.Yes
+        ):
             self.controller.start()
             self.wait_for(entered.is_set)
             StartQT5.closeEvent(window, event)

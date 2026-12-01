@@ -7,6 +7,10 @@ from PyQt5 import QtCore, QtWidgets
 import csm_qc
 
 
+DEFAULT_PRBS_TARGET = csm_qc.QcSettings.prbs_target
+DEFAULT_DLINE_TARGET = csm_qc.QcSettings.dline_target
+DEFAULT_ASD_THRESHOLD = csm_qc.QcSettings.asd_threshold
+
 _STATE_STYLE = {
     "waiting": "color: gray;",
     "running": "background-color: #fff3b0; font-weight: bold;",
@@ -69,22 +73,64 @@ class tab_qc(QtWidgets.QWidget):
         grid.addWidget(self.label_folder, 4, 1, 1, 2)
         layout.addWidget(inputs)
 
-        targets = QtWidgets.QGroupBox("Test targets")
+        targets = QtWidgets.QGroupBox("Test settings")
         target_grid = QtWidgets.QGridLayout(targets)
-        self.edit_prbs_target = QtWidgets.QLineEdit("1E-13")
-        self.edit_dline_target = QtWidgets.QLineEdit("1E-11")
+        target_grid.setColumnStretch(1, 1)
+        self.edit_prbs_target = QtWidgets.QLineEdit(f"{DEFAULT_PRBS_TARGET:.0E}")
+        self.edit_dline_target = QtWidgets.QLineEdit(f"{DEFAULT_DLINE_TARGET:.0E}")
         for edit in (self.edit_prbs_target, self.edit_dline_target):
             edit.setToolTip("0 skips the measurement; the configuration still runs as normal.")
         self.spin_threshold = QtWidgets.QSpinBox()
         self.spin_threshold.setRange(0, 255)
-        self.spin_threshold.setValue(114)
-        target_grid.setColumnStretch(1, 1)
-        target_grid.addWidget(QtWidgets.QLabel("PRBS target BER"), 0, 0)
-        target_grid.addWidget(self.edit_prbs_target, 0, 1)
-        target_grid.addWidget(QtWidgets.QLabel("BER monitor target BER"), 1, 0)
-        target_grid.addWidget(self.edit_dline_target, 1, 1)
-        target_grid.addWidget(QtWidgets.QLabel("ASD main threshold"), 2, 0)
-        target_grid.addWidget(self.spin_threshold, 2, 1)
+        self.spin_threshold.setValue(DEFAULT_ASD_THRESHOLD)
+        self.spin_monitor_scans = QtWidgets.QSpinBox()
+        self.spin_monitor_scans.setRange(1, 10000)
+        self.spin_monitor_scans.setValue(csm_qc.MONITOR_SCANS)
+        self.spin_monitor_scans.setToolTip(
+            f"Complete monitoring scans, one every {csm_qc.MONITOR_INTERVAL_S:g} s.")
+        self.spin_capture_min_s = self._seconds_box(csm_qc.CAPTURE_MIN_S)
+        self.spin_capture_max_s = self._seconds_box(csm_qc.CAPTURE_MAX_S)
+        self.spin_capture_triggers = QtWidgets.QSpinBox()
+        self.spin_capture_triggers.setRange(1, 10**9)
+        self.spin_capture_triggers.setValue(csm_qc.CAPTURE_MIN_TRIGGERS)
+        self.spin_capture_triggers.setToolTip("The run fails with fewer triggers.")
+        capture_row = QtWidgets.QHBoxLayout()
+        capture_row.addWidget(self.spin_capture_min_s)
+        capture_row.addWidget(QtWidgets.QLabel("to"))
+        capture_row.addWidget(self.spin_capture_max_s)
+        capture_row.addWidget(QtWidgets.QLabel("s; at least"))
+        capture_row.addWidget(self.spin_capture_triggers)
+        capture_row.addWidget(QtWidgets.QLabel("triggers"))
+        capture_row.addStretch(1)
+        capture_widget = QtWidgets.QWidget()
+        capture_widget.setLayout(capture_row)
+        capture_row.setContentsMargins(0, 0, 0, 0)
+        capture_widget.setToolTip(
+            "The run stops at the shorter time once it has the triggers, "
+            "and at the longer time in any case.")
+
+        # Each Skip box disables the inputs it makes irrelevant.
+        self.skip_boxes = {}
+        rows = (
+            ("prbs", "PRBS target BER", self.edit_prbs_target,
+             "Configure as normal but do not measure the PRBS BER (as target 0)."),
+            ("dline", "BER monitor target BER", self.edit_dline_target,
+             "Configure as normal but do not measure the D-line BER (as target 0)."),
+            ("monitor", "Monitoring runs", self.spin_monitor_scans,
+             "Leave out the monitoring step."),
+            ("capture", "Spectra run", capture_widget,
+             "Leave out the spectra (capture and ADC plot) step."),
+        )
+        for row, (key, label, widget, tip) in enumerate(rows):
+            skip = QtWidgets.QCheckBox("Skip")
+            skip.setToolTip(tip)
+            skip.toggled.connect(lambda checked, widget=widget: widget.setEnabled(not checked))
+            self.skip_boxes[key] = skip
+            target_grid.addWidget(QtWidgets.QLabel(label), row, 0)
+            target_grid.addWidget(widget, row, 1)
+            target_grid.addWidget(skip, row, 2)
+        target_grid.addWidget(QtWidgets.QLabel("ASD main threshold"), len(rows), 0)
+        target_grid.addWidget(self.spin_threshold, len(rows), 1)
         layout.addWidget(targets)
 
         buttons = QtWidgets.QHBoxLayout()
@@ -116,6 +162,14 @@ class tab_qc(QtWidgets.QWidget):
         progress_layout.addStretch(1)
         columns.addWidget(progress, 2)
         self._update_folder_hint()
+
+    @staticmethod
+    def _seconds_box(value):
+        box = QtWidgets.QSpinBox()
+        box.setRange(1, 24 * 3600)
+        box.setSuffix(" s")
+        box.setValue(int(value))
+        return box
 
     def _browse_bitstream(self):
         path, _ = QtWidgets.QFileDialog.getOpenFileName(
@@ -169,8 +223,13 @@ class tab_qc(QtWidgets.QWidget):
             return None, f"Bitstream file not found:\n{bitstream}"
         if not output:
             return None, "Choose the output location."
+        skip = {key: box.isChecked() for key, box in self.skip_boxes.items()}
         targets = []
-        for name, edit in (("PRBS", self.edit_prbs_target), ("BER monitor", self.edit_dline_target)):
+        for key, name, edit in (("prbs", "PRBS", self.edit_prbs_target),
+                                ("dline", "BER monitor", self.edit_dline_target)):
+            if skip[key]:
+                targets.append(0.0)  # Skipped: the text is not used.
+                continue
             try:
                 value = float(edit.text())
             except ValueError:
@@ -178,6 +237,10 @@ class tab_qc(QtWidgets.QWidget):
             if not 0.0 <= value < 1.0:
                 return None, f"{name} target BER must be a number such as 1E-13, or 0 to skip it."
             targets.append(value)
+        capture_min_s = self.spin_capture_min_s.value()
+        capture_max_s = self.spin_capture_max_s.value()
+        if not skip["capture"] and capture_min_s > capture_max_s:
+            return None, "The spectra run's shorter time must not exceed its longer time."
         device = self.tabs.lpgbt.current_ethernet_device()
         if not device or "ERROR" in device:
             return None, "Select an Ethernet interface on the Ethernet Capture page."
@@ -185,8 +248,16 @@ class tab_qc(QtWidgets.QWidget):
             return None, "Stop the running capture first."
         if self.tabs.monitor.worker is not None:
             return None, "Stop the running monitoring first."
-        return csm_qc.QcSettings(serial, operator, bitstream, output, targets[0], targets[1],
-                                 self.spin_threshold.value()), None
+        return csm_qc.QcSettings(
+            serial, operator, bitstream, output, targets[0], targets[1],
+            self.spin_threshold.value(),
+            monitor_scans=self.spin_monitor_scans.value(),
+            capture_min_s=float(capture_min_s),
+            capture_max_s=float(capture_max_s),
+            capture_min_triggers=self.spin_capture_triggers.value(),
+            skip_prbs=skip["prbs"], skip_dline=skip["dline"],
+            skip_monitor=skip["monitor"], skip_capture=skip["capture"],
+        ), None
 
     # ------------------------------------------------------------ run control
     def start(self):
@@ -252,8 +323,9 @@ class tab_qc(QtWidgets.QWidget):
         self.button_start.setEnabled(True)
         self.button_stop.setEnabled(False)
         if verdict == "PASS":
+            note = f"\n\n{reason}" if reason else ""  # Names any skipped tests.
             QtWidgets.QMessageBox.information(
-                self, "CSM QC passed", f"QC PASS.\n\nResults:\n{folder}")
+                self, "CSM QC passed", f"QC PASS.{note}\n\nResults:\n{folder}")
         elif verdict == "STOPPED":
             QtWidgets.QMessageBox.warning(
                 self, "CSM QC stopped", f"QC stopped by the operator.\n\nResults so far:\n{folder}")

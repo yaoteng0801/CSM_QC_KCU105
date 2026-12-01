@@ -74,7 +74,51 @@ class CaptureEngineTests(unittest.TestCase):
         engine.handle_packet(bytes(14) + hit(2) + bytes(2) + struct.pack(">H", 10), 23)
         self.assertEqual(engine.take_batch(), hit(0) + hit(1) + hit(2))
         self.assertEqual(engine.lost_packets, 2)
-        self.assertIn("packets=2 lost=2 bytes=15", engine.stats_line())
+        self.assertIn("packets=2 trailers=0 lost=2 bytes=15", engine.stats_line())
+
+
+    @staticmethod
+    def _packet(data, seq):
+        return bytes(14) + data + bytes(2) + struct.pack(">H", seq)
+
+    def test_trailer_limit_cuts_after_the_nth_trailer_and_ignores_later_packets(self):
+        from win_capture import CaptureEngine
+        engine = CaptureEngine(max_trailers=1)
+        first, second = event([hit(0)], 1), event([hit(1)], 2)
+        packet = self._packet(first + second, 0)
+        engine.handle_packet(packet, len(packet))
+        self.assertTrue(engine.trailer_limit_reached)
+        packet = self._packet(event([hit(2)], 3), 1)
+        engine.handle_packet(packet, len(packet))
+        self.assertEqual(engine.take_batch() + engine.finish(), first)
+        self.assertEqual(engine.total_packets, 1)
+        self.assertIn("packets=1 trailers=1 lost=0", engine.stats_line())
+
+    def test_trailers_are_counted_without_a_limit(self):
+        from win_capture import CaptureEngine
+        engine = CaptureEngine()
+        for seq in range(3):
+            packet = self._packet(event([hit(seq)], seq + 1), seq)
+            engine.handle_packet(packet, len(packet))
+        self.assertFalse(engine.trailer_limit_reached)
+        self.assertEqual(engine.total_trailers, 3)
+
+    def test_command_line_stops_at_the_trailer_limit(self):
+        events = [event([hit(i)], i + 1) for i in range(3)]
+        with tempfile.TemporaryDirectory() as folder:
+            path, output = Path(folder) / "in.pcap", Path(folder) / "out.dat"
+            with path.open("wb") as f:
+                f.write(struct.pack("<IHHIIII", 0xa1b2c3d4, 2, 4, 0, 0, 65535, 1))
+                for seq, data in enumerate(events):
+                    packet = self._packet(data, seq)
+                    f.write(struct.pack("<IIII", seq, 0, len(packet), len(packet)) + packet)
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "win_capture.py"), "--input-pcap", str(path),
+                 "--output", str(output), "--max-trailers", "2"],
+                check=True, capture_output=True, text=True)
+            self.assertEqual(output.read_bytes(), events[0] + events[1])
+        self.assertIn("MINIDAQ_STATUS trailer_limit_reached total=2", result.stderr)
+        self.assertIn("trailers=2", result.stderr)
 
 
 if __name__ == "__main__":

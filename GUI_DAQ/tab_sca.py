@@ -1,3 +1,4 @@
+from pop_mezz_live import pop_mezz_live
 from PyQt5 import QtCore, QtGui, QtWidgets
 from sca_transaction_ids import next_sca_transaction_id
 
@@ -506,3 +507,21 @@ class tab_sca(object):
             return
         dialog = MezzMonitorTestDialog(self, selected, self.pushButton_monitor_test.window())
         dialog.exec_()
+
+    def open_live_selector(self):
+        if getattr(getattr(self, 'combined_monitor', None), 'worker', None) is not None:
+            QtWidgets.QMessageBox.information(
+                self.combined_monitor.parent, 'Monitoring busy', 'Stop the combined run before opening a live monitor.'
+            )
+            return
+        dialog = getattr(self, '_live_selector_dialog', None)
+        if dialog is None:
+            dialog = pop_mezz_live(self)
+            dialog.setAttribute(QtCore.Qt.WA_DeleteOnClose)
+            dialog.destroyed.connect(
+                lambda _=None: setattr(self, '_live_selector_dialog', None)
+            )
+            self._live_selector_dialog = dialog
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()

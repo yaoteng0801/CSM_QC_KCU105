@@ -5,6 +5,7 @@ import inspect
 import os
 import re
 
+from tab_express import tab_express
 from tab_capture import tab_capture
 from tab_geometry import tab_geometry
 from tab_lpgbt import tab_lpgbt
@@ -107,6 +108,8 @@ class Ui_MainWindow:
         )
         self._tab_scroll_areas = []
         mainLayout.addWidget(self.tabWidget)
+
+        express_tab = self._add_scrollable_tab("Express Setup")
 
         # ---------------- Ethernet capture tab ----------------
         capture_tab = self._add_scrollable_tab("Ethernet Capture")
@@ -309,10 +312,36 @@ class Ui_MainWindow:
         # One monitor schedule and CSV for mezzanine and CSM selections.
         monitor_tab = self._add_scrollable_tab("Monitoring")
         self.tab_monitor_inst = tab_monitor(monitor_tab, self.eth)
+        self.tab_capture_inst.set_combined_monitor(self.tab_monitor_inst)
         self.tab_sca_inst = self.tab_monitor_inst.mezz
         self.tab_csm_inst = self.tab_monitor_inst.csm
         self._finalize_scrollable_tab(monitor_tab)
 
+        self.tab_sca_inst.combined_monitor = self.tab_monitor_inst
+        self.tab_csm_inst.combined_monitor = self.tab_monitor_inst
+        self.tab_express_inst = tab_express(
+            express_tab,
+            self.eth,
+            ethernet_device_callback=self.tab_capture_inst.current_device,
+            lpgbt_tab=self.tab_lpgbt_inst,
+            mezz_tab=self.mezz_tab_inst,
+            sca_tab=self.tab_sca_inst,
+            csm_tab=self.tab_csm_inst,
+            rt_calibration_widgets=[tab.rt_calibration for tab in self.tab_geometries],
+            geometry_editors=[tab.settings_editor for tab in self.tab_geometries],
+        )
+        self.tab_capture_inst.combo_iface.currentTextChanged.connect(
+            self.tab_express_inst.set_ethernet_device
+        )
+        self.tab_express_inst.set_ethernet_device(self.tab_capture_inst.current_device())
+        self.tab_capture_inst.set_run_context_callbacks(
+            test_chamber_1_callback=self.tab_express_inst.test_chamber_1_text,
+            test_chamber_2_callback=self.tab_express_inst.test_chamber_2_text,
+        )
+        self.tab_express_inst.add_chamber_name_listener(
+            self.tab_capture_inst.set_testing_chamber_display
+        )
+        self._finalize_scrollable_tab(express_tab)
         qc_tab = self._add_scrollable_tab("CSM QC")
         self.tab_qc_inst = tab_qc(
             qc_tab,
@@ -338,7 +367,7 @@ class Ui_MainWindow:
 
         # Construction follows controller dependencies; display follows the
         # operator's workflow, retaining Diagnostics after the requested tabs.
-        pages = [lpgbt_tab, mezz_tab, capture_tab, monitor_tab, spectra_tab, qc_tab,
+        pages = [express_tab, capture_tab, spectra_tab, lpgbt_tab, mezz_tab, monitor_tab, qc_tab,
                  *geometry_pages, elink_tab, eom_tab, status_tab]
         for position, page in enumerate(pages):
             scroll = next(area for area in self._tab_scroll_areas if area.widget() is page)

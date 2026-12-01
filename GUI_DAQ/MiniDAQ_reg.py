@@ -1,14 +1,31 @@
 from PyQt5 import QtCore
+from configparser import ConfigParser
+from pathlib import Path
+import os
+import tempfile
 from triggerless_filters import TubeFilterSettings
 
 
 class MiniDAQ_reg(QtCore.QObject):
     register_changed = QtCore.pyqtSignal(str, object)
+    DEFAULT_WINDOW_CYCLES = 20
     MIN_WINDOW_CYCLES = 1
     MAX_HIT_THRESHOLD = 256
     MAX_NOISE_TEST_MODE = 2
+    INI_PARAMETERS = frozenset((
+        'uplink_rst down_rst sca_reset global_rst bc_rst event_rst master_rst '
+        'TRST en_int_trigger enable_hit hit_inv hit_single hit_width hit_interval '
+        'correct_counter_th enable_K28_1 enable_320M trigger_deadtime match_window '
+        'search_margin bc_offset reject_offset rollover coarse_count_offset '
+        'en_relative_trig_data enable_matching trigger_redge trigger_latency '
+        'phase_sel_160M_20b_reg window_cycles hit_upper_threshold run_enable '
+        'fsm_watchdog_cycles tdc_chamber_map'
+    ).split())
+    RESTORE_EXCLUDED = frozenset((
+        'uplink_rst down_rst sca_reset global_rst bc_rst event_rst master_rst hit_single run_enable'
+    ).split())
 
-    def __init__(self):
+    def __init__(self, settings_path=None, *, load_saved=False):
         super().__init__()
         self.register_table = [
             [2, 'uplink_rst', 1, 0],
@@ -40,7 +57,7 @@ class MiniDAQ_reg(QtCore.QObject):
             [28, 'trigger_redge', 1, 0],
             [29, 'trigger_latency', 8, 100],
             [30, 'phase_sel_160M_20b_reg', 80, 0],
-            [37, 'window_cycles', 16, 20],
+            [37, 'window_cycles', 16, self.DEFAULT_WINDOW_CYCLES],
             [38, 'hit_threshold', 10, 4],
             [39, 'hit_upper_threshold', 10, 128],
             [40, 'run_enable', 1, 0],
@@ -54,6 +71,76 @@ class MiniDAQ_reg(QtCore.QObject):
             [71, 'external_trigger_config', 24, 0xAAAA11],
             [72, 'sma_trigger_enable', 4, 15],
         ]
+        self.parameters_path = Path(settings_path) if settings_path else Path(__file__).with_name('minidaq_parameters.ini')
+        self.has_saved_parameters = self.load_parameters() if load_saved else False
+
+    def load_parameters(self):
+        """Read the operator's saved register values into the shared model."""
+        if not self.parameters_path.is_file():
+            print(f'[WARN] MiniDAQ parameters file missing: {self.parameters_path}')
+            return False
+        parser = ConfigParser(interpolation=None)
+        parser.optionxform = str
+        try:
+            with self.parameters_path.open(encoding='utf-8') as source:
+                parser.read_file(source)
+        except (OSError, ValueError) as exc:
+            print(f'[WARN] Cannot read MiniDAQ parameters: {exc}')
+            return False
+        if not parser.has_section('parameters'):
+            print('[WARN] MiniDAQ parameters file has no [parameters] section')
+            return False
+        updates = []
+        for pos, (_address, name, width, _old) in enumerate(self.register_table):
+            if name not in self.INI_PARAMETERS:
+                continue
+            if not parser.has_option('parameters', name):
+                print(f'[WARN] Missing MiniDAQ parameter {name}; restore cancelled')
+                return False
+            raw = parser.get('parameters', name)
+            try:
+                value = int(raw.strip(), 0)
+                lower, upper = self.value_limits(name, width)
+                if not lower <= value <= upper:
+                    raise ValueError('out of register range')
+            except ValueError:
+                print(f'[WARN] Invalid MiniDAQ parameter {name}={raw!r}; restore cancelled')
+                return False
+            # A fixed file must not restart a previous acquisition.
+            updates.append((pos, 0 if name == 'run_enable' else value))
+        for pos, value in updates:
+            self.set_register_value(pos, value)
+        return True
+
+    def save_parameters(self):
+        """Write the current setup values only when Set as default is clicked."""
+        parser = ConfigParser(interpolation=None)
+        parser.optionxform = str
+        parser['parameters'] = {}
+        for _address, name, width, value in self.register_table:
+            if name not in self.INI_PARAMETERS:
+                continue
+            # Record checkbox states as selected; only a running acquisition
+            # must never become a default that starts on the next load.
+            if name == 'run_enable':
+                value = 0
+            parser['parameters'][name] = hex(value) if width > 32 else str(int(value))
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                'w', encoding='utf-8', dir=self.parameters_path.parent,
+                prefix='.minidaq_parameters.', delete=False,
+            ) as target:
+                temporary = Path(target.name)
+                parser.write(target, space_around_delimiters=False)
+            os.replace(temporary, self.parameters_path)
+        except OSError as exc:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+            print(f'[ERROR] Cannot save MiniDAQ defaults: {exc}')
+            return False
+        self.has_saved_parameters = True
+        return True
 
     def value_limits(self, name, bit_width):
         min_value = 0
@@ -139,7 +226,7 @@ class MiniDAQ_reg(QtCore.QObject):
             [28, 'trigger_redge', 1, 0],
             [29, 'trigger_latency', 8, 100],
             [30, 'phase_sel_160M_20b_reg', 80, 0],
-            [37, 'window_cycles', 16, 20],
+            [37, 'window_cycles', 16, self.DEFAULT_WINDOW_CYCLES],
             [38, 'hit_threshold', 10, 4],
             [39, 'hit_upper_threshold', 10, 128],
             [40, 'run_enable', 1, 0],

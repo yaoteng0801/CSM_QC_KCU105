@@ -4,6 +4,7 @@ import functools
 from pop_single_mezz import pop_single_mezz
 from ASDreg import *
 import os
+from mezz_yaml import apply_mezz_yaml, load_mezz_yaml, save_mezz_yaml
 
 
 
@@ -12,7 +13,11 @@ class pop_mezz_setup(QtWidgets.QDialog):
 
     def open_dialog(self, dialog_class, instance, mezz_no):
         print("Configuring mezz %d"%mezz_no)
-        dialog = dialog_class(instance)
+        dialog = dialog_class(
+            instance,
+            self,
+            asd_main_thr_changed_callback=self.asd_main_thr_changed_callback,
+        )
         result = dialog.exec_()  # exec_() for modal behavior, show() for non-modal
 
         # After closing the mezz pop-up, ask if settings should be copied to other mezz instances
@@ -49,10 +54,16 @@ class pop_mezz_setup(QtWidgets.QDialog):
 
 
 
-    def __init__(self, CSM_list, parent=None):
+    def __init__(
+        self,
+        CSM_list,
+        parent=None,
+        asd_main_thr_changed_callback=None,
+    ):
         super().__init__(parent)
         self.setWindowTitle("Mezz Config")
         self.CSM_list = CSM_list
+        self.asd_main_thr_changed_callback = asd_main_thr_changed_callback
         self.resize(600, 400)
         self.setup_UI()
 
@@ -79,7 +90,7 @@ class pop_mezz_setup(QtWidgets.QDialog):
         self.pushButton_TDC_setup = self.create_button("Save_setup", row, column, 2, self.save_settings, layout = self.gridLayout)
 
         column += 2
-        self.pushButton_TDC_setup = self.create_button("Load_setup", row, column, 2, self.read_settings, layout = self.gridLayout)
+        self.pushButton_TDC_setup = self.create_button("Load_setup", row, column, 2, self.load_settings, layout = self.gridLayout)
 
         column += 2
         self.pushButton_TDC_setup = self.create_button("Save_default", row, column, 2, self.save_settings_default, layout = self.gridLayout)
@@ -96,63 +107,72 @@ class pop_mezz_setup(QtWidgets.QDialog):
     def save_settings(self):
         options = QtWidgets.QFileDialog.Options()
         options |= QtWidgets.QFileDialog.DontUseNativeDialog
-        folder_path = QtWidgets.QFileDialog.getExistingDirectory(self, "Select Folder", "", options=options)
-        if folder_path:
-            self.save_settings_to_file(folder_path)
+        file_path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self,
+            "Save Mezz Settings",
+            self._settings_directory(),
+            "YAML Files (*.yml *.yaml);;All Files (*)",
+            options=options,
+        )
+        if file_path:
+            if not file_path.lower().endswith((".yml", ".yaml")):
+                file_path += ".yml"
+            self.save_settings_to_file(file_path)
         else:
-            print("Folder "+folder_path+" does not exist")
+            print("Settings saving canceled.")
 
-    def read_settings(self):
+    def load_settings(self):
         options = QtWidgets.QFileDialog.Options()
         options |= QtWidgets.QFileDialog.DontUseNativeDialog
-        folder_path = QtWidgets.QFileDialog.getExistingDirectory(self, "Select Folder", "", options=options)
-        if folder_path:
-            self.read_settings_from_file(folder_path)
+        file_path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self,
+            "Load Mezz Settings",
+            self._settings_directory(),
+            "YAML Files (*.yml *.yaml);;All Files (*)",
+            options=options,
+        )
+        if file_path:
+            self.read_settings_from_file(file_path)
         else:
-            print("Folder "+folder_path+" does not exist")
+            print("Settings loading canceled.")
+
+    # Compatibility name retained for older callers.
+    read_settings = load_settings
+
+    @staticmethod
+    def _settings_directory():
+        return os.path.join(os.path.dirname(os.path.abspath(__file__)), "Mezz_setup")
 
     def save_settings_default(self):
-        current_folder = os.getcwd()
-        folder_path = current_folder+'/Mezz_setup_default'
-        if not os.path.exists(folder_path):
-            os.makedirs(folder_path)
-            print(f"Folder '{folder_path}' created.")
-        self.save_settings_to_file(folder_path)
+        folder_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Mezz_setup_default")
+        self.save_settings_to_file(os.path.join(folder_path, "mezz_settings_default.yml"))
 
     def read_settings_default(self):
-        current_folder = os.getcwd()
-        folder_path = current_folder+'/Mezz_setup_default'
-        self.read_settings_from_file(folder_path)
+        file_path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)),
+            "Mezz_setup_default",
+            "mezz_settings_default.yml",
+        )
+        self.read_settings_from_file(file_path)
 
-    def read_settings_from_file(self,folder_path):
-        if os.path.exists(folder_path):
+    def read_settings_from_file(self, file_path, confirm=True):
+        if confirm:
             reply = QtWidgets.QMessageBox.question(
                 self,
                 "Load Settings",
-                f"Do you want to load settings from {folder_path}?",
-                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No
+                f"Do you want to load settings from {file_path}?",
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
             )
-            if reply == QtWidgets.QMessageBox.Yes:
-                for j in range(len(self.CSM_list)):
-                    for i in range(len(self.CSM_list[j].TDC_list)):
-                        try:
-                            TDC_file_path = folder_path+'/Mezz%02dTDC.txt'%(j*20+i)
-                            self.populate_instance(TDC_file_path,self.CSM_list[j].TDC_list[i])
-                        except Exception as e:
-                            QtWidgets.QMessageBox.critical(self, "Error", f"Failed to load file: {str(e)}")
-
-
-                        for k in range(len(self.CSM_list[j].TDC_list[i].ASD_list)):
-                            try:
-                                ASD_file_path = folder_path+'/Mezz%02dASD%d.txt'%(j*20+i,k)
-                                self.populate_instance(ASD_file_path,self.CSM_list[j].TDC_list[i].ASD_list[k])
-                            except Exception as e:
-                                QtWidgets.QMessageBox.critical(self, "Error", f"Failed to load file: {str(e)}")
-                print("Settings loaded from "+folder_path)
-            else:
+            if reply != QtWidgets.QMessageBox.Yes:
                 print("Settings loading canceled.")
-        else:
-            print("Folder "+folder_path+" does not exist")
+                return False
+        try:
+            count = apply_mezz_yaml(self.CSM_list, load_mezz_yaml(file_path))
+        except Exception as error:
+            QtWidgets.QMessageBox.critical(self, "Error", str(error))
+            return False
+        print(f"Loaded {count} TDC/ASD settings from {file_path}")
+        return True
                             
 
     def populate_instance(self,file_path, instance):
@@ -172,46 +192,24 @@ class pop_mezz_setup(QtWidgets.QDialog):
 
 
 
-    def save_settings_to_file(self,folder_path):
-        if os.path.exists(folder_path):
+    def save_settings_to_file(self, file_path, confirm=True):
+        if confirm:
             reply = QtWidgets.QMessageBox.question(
                 self,
                 "Save Settings",
-                f"Do you want to save settings to {folder_path}?",
-                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No
+                f"Do you want to save settings to {file_path}?",
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
             )
-            if reply == QtWidgets.QMessageBox.Yes:
-                for j in range(len(self.CSM_list)):
-                    for i in range(len(self.CSM_list[j].TDC_list)):
-                        try:
-                            with open(folder_path+'/Mezz%02dTDC.txt'%(j*20+i), 'w') as tdc_file:
-                                for key, value in self.CSM_list[j].TDC_list[i].__dict__.items():
-                                    # other_instance.__dict__[key][0] = value[0]
-                                    if isinstance(value, list) and all(not isinstance(item, list) for item in value) and not isinstance(value[0], ASD_chip):
-                                        tdc_file.write(key)
-                                        tdc_file.write(',')
-                                        tdc_file.write(value[0])
-                                        tdc_file.write('\n')
-                        except Exception as e:
-                            QtWidgets.QMessageBox.critical(self, "Error", f"Failed to save file: {str(e)}")
-
-                        for k in range(len(self.CSM_list[j].TDC_list[i].ASD_list)):
-                            try:
-                                with open(folder_path+'/Mezz%02dASD%d.txt'%(j*20+i,k), 'w') as asd_file:
-                                    for key, value in self.CSM_list[j].TDC_list[i].ASD_list[k].__dict__.items():
-                                        # other_instance.__dict__[key][0] = value[0]
-                                        if isinstance(value, list) and all(not isinstance(item, list) for item in value):
-                                            asd_file.write(key)
-                                            asd_file.write(',')
-                                            asd_file.write(value[0])
-                                            asd_file.write('\n')
-                            except Exception as e:
-                                QtWidgets.QMessageBox.critical(self, "Error", f"Failed to save file: {str(e)}")
-                print("All setups are saved to "+folder_path)
-            else:
+            if reply != QtWidgets.QMessageBox.Yes:
                 print("Settings saving canceled.")
-        else:
-            print("Folder "+folder_path+" does not exist")
+                return False
+        try:
+            saved_path = save_mezz_yaml(file_path, self.CSM_list)
+        except Exception as error:
+            QtWidgets.QMessageBox.critical(self, "Error", str(error))
+            return False
+        print("All setups are saved to " + saved_path)
+        return True
 
 
         
@@ -226,4 +224,3 @@ class pop_mezz_setup(QtWidgets.QDialog):
         button.clicked.connect(slot_function)
         return button
         
-

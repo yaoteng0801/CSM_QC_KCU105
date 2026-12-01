@@ -1,6 +1,7 @@
 # tab_spectra.py
 from __future__ import annotations
 
+from types import SimpleNamespace
 from PyQt5 import QtWidgets, QtCore
 import os
 import re
@@ -237,7 +238,7 @@ class _HistPlot:
     """
     __slots__ = ("plot", "curve", "fit_curve", "stats_text", "_fx", "_fy")
 
-    def __init__(self, plot: pg.PlotWidget, *, stats_pos=(0.0, 0.8), stats_anchor=(0, 1)):
+    def __init__(self, plot: pg.PlotWidget, *, stats_pos=(0.02, 0.98), stats_anchor=(0, 0)):
         self.plot = plot
         self.plot.showGrid(x=True, y=True, alpha=0.2)
         self.plot.setMenuEnabled(False)
@@ -255,7 +256,10 @@ class _HistPlot:
         )
 
         self._fx, self._fy = float(stats_pos[0]), float(stats_pos[1])
-        self.stats_text = pg.TextItem("", anchor=stats_anchor, color=(0, 0, 0))
+        self.stats_text = pg.TextItem(
+            "", anchor=stats_anchor, color=(0, 0, 0), fill=(255, 255, 255, 220)
+        )
+        self.stats_text.setZValue(20)
 
         vb = self.plot.getViewBox()
         vb.addItem(self.stats_text, ignoreBounds=True)
@@ -291,6 +295,7 @@ class _HistPlot:
         xlabel: str = "",
         xunits: str = "",
         show_stats: bool = True,
+        entry_count=None,
         fit_x=None,
         fit_y=None,
         extra_stats_lines=None,
@@ -322,14 +327,14 @@ class _HistPlot:
         lines = []
         if show_stats:
             n = float(np.sum(counts))
+            entries = int(n) if entry_count is None else int(entry_count)
+            lines.append(f"entry={entries}")
             if n > 0:
                 centers = 0.5 * (edges[:-1] + edges[1:])
                 mean, std = _weighted_mean_std(centers, counts)
-                lines.append(f"N={int(n)}")
                 lines.append(f"mean={mean:.2f} {xunits}".strip())
                 lines.append(f"std={std:.2f} {xunits}".strip())
             else:
-                lines.append("N=0")
                 lines.append("mean=0")
                 lines.append("std=0")
 
@@ -352,7 +357,7 @@ class _BarPlot24:
     """
     __slots__ = ("plot", "bars", "rate_ref_line", "stats_text", "_fx", "_fy", "_log_y")
 
-    def __init__(self, plot: pg.PlotWidget, *, stats_pos=(0.0, 0.8), stats_anchor=(0, 1)):
+    def __init__(self, plot: pg.PlotWidget, *, stats_pos=(0.02, 0.98), stats_anchor=(0, 0)):
         self.plot = plot
         self.plot.setAxisItems({'left': SparseLogAxisItem(orientation='left')})
         self.plot.showGrid(x=True, y=True, alpha=0.2)
@@ -384,7 +389,10 @@ class _BarPlot24:
         self.plot.setLabel("bottom", "Channel", units="")
         self.plot.getAxis("bottom").setTicks([[(i, str(i)) for i in range(0, 24, 2)]])
 
-        self.stats_text = pg.TextItem("", anchor=stats_anchor, color=(0, 0, 0))
+        self.stats_text = pg.TextItem(
+            "", anchor=stats_anchor, color=(0, 0, 0), fill=(255, 255, 255, 220)
+        )
+        self.stats_text.setZValue(20)
         vb = self.plot.getViewBox()
         vb.addItem(self.stats_text, ignoreBounds=True)
         vb.sigRangeChanged.connect(lambda *args: self._reposition_stats())
@@ -426,7 +434,7 @@ class _BarPlot24:
         title: str,
         ylabel: str = "Counts",
         yunits: str = "",
-        total_label: str = "N",
+        total_label: str = "entry",
         total_units: str = "",
         total_format: str = ".0f",
         extra_stats_lines=None,
@@ -673,7 +681,7 @@ class _GridSpectraBase(QtCore.QObject):
                 pw = self.grid.addPlot(row=r, col=c)
                 pw.setLabel("bottom", self.x_label, units=self.x_units)
                 pw.setLabel("left", "Counts")
-                self._plots.append(self._plot_wrapper_cls(pw, stats_pos=(0.0, 0.8), stats_anchor=(0, 1)))
+                self._plots.append(self._plot_wrapper_cls(pw, stats_pos=(0.02, 0.98), stats_anchor=(0, 0)))
         try:
             gl = self.grid.ci.layout
             for c in range(self.plots_cols):
@@ -1315,7 +1323,7 @@ class tab_channel_hits_base(_GridSpectraBase):
             return counts, {
                 "ylabel": "Counts",
                 "yunits": "",
-                "total_label": "N",
+                "total_label": "entry",
                 "total_units": "",
                 "total_format": ".0f",
                 "enabled_channel_mask": enabled_mask,
@@ -1440,7 +1448,60 @@ class tab_adc_spectra(tab_spectra_base):
         return (title, counts, nbins)
 
 
-class tab_tdc_spectra(tab_spectra_base):
+class _TDCFitSelection:
+    """Select accumulated fit-only or all-event TDC timing without refitting."""
+
+    def _build_controls(self, top_layout: QtWidgets.QHBoxLayout) -> None:
+        super()._build_controls(top_layout)
+        self.chk_fit_only = QtWidgets.QCheckBox("Fit data only")
+        self.chk_fit_only.setToolTip(
+            "Checked: hits retained by accepted track fits. Unchecked: all hits; "
+            "use fitted T0 when available, otherwise the earliest rollover-corrected "
+            "hit as T0. Slew correction applies to both. Both views use the same "
+            "range; unchecked entry totals include out-of-range hits."
+        )
+        self.chk_fit_only.setChecked(True)
+        self.chk_fit_only.toggled.connect(lambda _checked: self._redraw())
+        top_layout.addWidget(self.chk_fit_only)
+
+    def _redraw(self):
+        original = self._last_snap
+        triggerless = (
+            original is not None
+            and int(getattr(original, "acquisition_mode", 0)) == 1
+            and int(getattr(original, "noise_test_mode", 0)) == 0
+        )
+        self.chk_fit_only.setEnabled(original is None or triggerless)
+        if triggerless and not self.chk_fit_only.isChecked():
+            selected = SimpleNamespace(**vars(original))
+            selected.tdc_hist = getattr(original, "all_tdc_hist", None)
+            selected.tdc_ch_hist = getattr(original, "all_tdc_ch_hist", None)
+            selected.tdc_entries = original.all_tdc_entries
+            selected.tdc_ch_entries = original.all_tdc_ch_entries
+            selected.tdc_bins = selected.ch_tdc_bins = original.all_tdc_bins
+            selected.tdc_time_min_ns = original.all_tdc_time_min_ns
+            selected.tdc_time_max_ns = original.all_tdc_time_max_ns
+            selected.tdc_time_label = original.all_tdc_time_label
+            self._last_snap = selected
+        try:
+            super()._redraw()
+        finally:
+            self._last_snap = original
+
+    def _prepare_plot_counts(self, snap, item, counts, nbins):
+        counts, kwargs = super()._prepare_plot_counts(snap, item, counts, nbins)
+        if self.hist_attr == "tdc_ch_hist":
+            entries = getattr(snap, "tdc_ch_entries", None)
+            if entries is not None:
+                kwargs["entry_count"] = entries[self.tdc, int(item)]
+        else:
+            entries = getattr(snap, "tdc_entries", None)
+            if entries is not None:
+                kwargs["entry_count"] = entries[int(item)]
+        return counts, kwargs
+
+
+class tab_tdc_spectra(_TDCFitSelection, tab_spectra_base):
     def __init__(self, parent_widget, backend, n_tdcs: int = 40):
         super().__init__(
             parent_widget,
@@ -1517,7 +1578,7 @@ class tab_adc_channels(tab_channel_spectra_base):
         return (title, counts, nbins)
 
 
-class tab_tdc_channels(tab_channel_spectra_base):
+class tab_tdc_channels(_TDCFitSelection, tab_channel_spectra_base):
     def __init__(self, parent_widget, backend, n_tdcs: int = 40, n_channels: int = 24):
         super().__init__(
             parent_widget,
@@ -1782,7 +1843,10 @@ class tab_fit_residual_overall(QtCore.QObject):
             pen=pg.mkPen(color=(220, 0, 0), width=2.0),
         )
 
-        self.stats_text = pg.TextItem("", anchor=(0, 1), color=(0, 0, 0))
+        self.stats_text = pg.TextItem(
+            "", anchor=(0, 0), color=(0, 0, 0), fill=(255, 255, 255, 220)
+        )
+        self.stats_text.setZValue(20)
         vb = self.plot.getViewBox()
         vb.addItem(self.stats_text, ignoreBounds=True)
         vb.sigRangeChanged.connect(lambda *args: self._reposition_stats())
@@ -1806,7 +1870,7 @@ class tab_fit_residual_overall(QtCore.QObject):
         try:
             vb = self.plot.getViewBox()
             (x0, x1), (y0, y1) = vb.viewRange()
-            self.stats_text.setPos(x0 + 0.01 * (x1 - x0), y0 + 0.85 * (y1 - y0))
+            self.stats_text.setPos(x0 + 0.02 * (x1 - x0), y0 + 0.98 * (y1 - y0))
         except Exception:
             return
 
@@ -1907,9 +1971,9 @@ class tab_fit_residual_overall(QtCore.QObject):
         n = float(np.sum(counts))
         if n > 0.0:
             mean, std = _weighted_mean_std(centers, counts)
-            self.stats_text.setText(f"N={int(n)}\nmean={mean:.3f} mm\nstd={std:.3f} mm")
+            self.stats_text.setText(f"entry={int(n)}\nmean={mean:.3f} mm\nstd={std:.3f} mm")
         else:
-            self.stats_text.setText("N=0\nmean=0\nstd=0")
+            self.stats_text.setText("entry=0\nmean=0\nstd=0")
         self._reposition_stats()
 
         fit = _fit_double_gauss_hist(centers, counts, binw)

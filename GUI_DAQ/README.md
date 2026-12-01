@@ -2,7 +2,8 @@
 
 This directory contains the current `master` GUI for MiniDAQ configuration,
 Ethernet acquisition, monitoring, geometry display, and `.dat` replay. The GUI
-and all hardware-control paths are Ethernet-only. See the
+uses Ethernet for detector control and acquisition; MiniDAQ FPGA programming
+uses XSDB and `hw_server` from the installed Xilinx tools. See the
 [repository README](../README.md) for the firmware architecture, register 61
 chamber map, FIFO configuration, and complete 40-bit data formats.
 
@@ -11,8 +12,70 @@ chamber map, FIFO configuration, and complete 40-bit data formats.
 ```bash
 cd GUI_DAQ
 source ./install_native.sh
-python GUI_DAQ_init.py
+python openWindow.py
 ```
+
+## Express Setup
+
+The first tab brings MiniDAQ programming, CSM/lpGBT setup, chamber selection,
+mezzanine configuration, and live-monitor shortcuts onto one page. Select the
+Ethernet interface on **Ethernet Capture** first; Express uses that same interface.
+
+The **UID** dropdown is populated by a background JTAG scan at startup. Discovery
+uses lightweight XSDB when supplied by the selected installation, with Vivado
+Hardware Manager as a fallback. The scan log reports the engine and elapsed time. It lists
+only adapters with a detected **XCKU** FPGA, displaying both the adapter serial
+and device name. Use **Scan** to refresh after changing cables. A previous
+selection is restored when available; with multiple new targets, choose the
+board explicitly. Discovery reads device identities without programming or
+resetting the FPGA. Loading is blocked until the scan finishes and a target is
+selected. Closing the GUI cancels discovery and cleans up its private processes.
+
+- **Load miniDAQ** uses XSDB from the entered Xilinx tools version, selected UID
+  and FPGA device, server port, and firmware basename. After verified programming it waits for link settling
+  and restores `minidaq_parameters.ini`. Set persistent register defaults using
+  **MiniDAQ_setup → Set as default**. Loading defaults never starts acquisition.
+- **Load CSM** configures the checked master/slave lpGBTs and programs the CSM
+  FPGAs selected by the separate programming-progress checkboxes. Choose the CSM
+  bitstream with **Browse**; programming progress is shared with LpGBT Config.
+  Master bootstrap writes may initially have no reply, but setup passes only
+  after three consecutive uplink-ready reads. An unverified bootstrap is then
+  repeated with reply verification and its uplink checked again. Final link
+  verification reads hardware status rather than trusting an indicator color.
+  Leave absent CSMs' lpGBT and FPGA programming checkboxes unchecked.
+- Enter each CSM's chamber name and click **Select mezz** to load matching RT
+  and geometry files when available. **Auto** selects all mezzanines,
+  **Chamber-depend** uses the chamber reference range, and **Manual** keeps the
+  checked selection. Auto continues with detected boards even when other slots
+  are empty. A blank chamber name preserves that CSM's current selection.
+  Setup stops if the scan detects no boards. Selection and status are shared with Mezz Config.
+- **Mezz Config** runs scan, optional YAML settings, TDC/ASD programming, reset,
+  D-line checking, and input restoration. **Full setup** performs MiniDAQ and CSM
+  programming first, then the mezzanine sequence. A failed task stops the sequence.
+- The ASD threshold is displayed in mV (`2 × (code − 128)`). Changing it updates
+  the shared configuration; program ASDs to apply it. Each mezzanine shows TDC,
+  ASD, and D-line indicators. Live-monitor buttons open measurement selectors.
+
+The port retains this project's startup acquisition defaults, including the
+20-cycle window and 40000-cycle pulse interval. Online Capture Setup and the
+TDC spectra fit/all-hit selection are preserved. **Load miniDAQ** and **Full
+setup** locate the requested Vivado/Vivado Lab installation when installed, otherwise
+an available installation from PATH or the usual `/tools`, `/hdd`, and `/opt`
+Xilinx folders. Programming requires executable `xsdb` alongside those tools;
+it does not launch Vivado Hardware Manager. The resolved tool and bitstream paths are printed before launch.
+The bitstream field accepts a full `.bit` path or the legacy firmware basename.
+If that basename is absent from `firmware/`, the newest matching file in the
+sibling `firm_MiniDAQ` build is used. XSDB loads only the `.bit` file; `.ltx` files
+are used separately for Vivado ILA debugging. The launcher reuses an existing
+hardware server or starts and cleans up its own server, without killing others.
+Before launching XSDB, the GUI checks that a configured Digilent UID is among
+the connected USB adapters. If two adapters are connected, choose the one wired
+to MiniDAQ. An existing local server restricted to another UID is left running;
+programming uses its own temporary port instead. Stage messages appear in the
+GUI log, and a stalled XSDB process is stopped after 120 seconds. XSDB selects
+the exact adapter, FPGA part, and chain position from the dropdown, uses 15 MHz
+JTAG, and checks configuration status before reporting success. Full setup stops
+if programming or the subsequent parameter restoration fails.
 
 ## Program a CSM FPGA over Ethernet
 
@@ -253,11 +316,18 @@ fit residuals select the curve using the hit layer and the loaded geometry's
 radii, layer counts, and spacings differ. Each Geometry tab has an independent RT assignment.
 
 For framed **Triggerless** capture and DAT replay, both TDC spectra use
-`t_corr_ns - fitted T0`, with a separate fitted T0 for each chamber-event.
-Only hits that pass the existing event-quality and fit-inlier selections enter
-these spectra, so their totals can be smaller than the raw CH Hits totals.
-The plot label is **Drift time (event T0)**, and its range follows the loaded
-RT calibration. This requires a valid RT calibration and the C++ track fitter.
+**Fit data only**, checked by default. This plots `t_corr_ns - fitted T0`,
+with a separate fitted T0 for each chamber-event, using only accepted track
+fits and their retained hits. This view requires an RT calibration and the
+C++ track fitter, and its range follows the loaded RT calibration.
+Uncheck the box to include all hits from every decoded chamber-event, without
+the software quality or fit-inlier cuts. Events with a fit use its fitted T0.
+Events without a fit use the earliest raw hit after 17-bit rollover correction
+as T0; time slew correction still applies. Both views use the same fixed range
+and bin width. In the unchecked view, `entry` includes underflow and overflow
+hits; histogram bars, mean, and standard deviation use only in-range hits.
+Both views accumulate throughout capture/replay,
+so changing the checkbox also switches the data already collected.
 Triggered spectra continue to use `hit_ledge - trigger_ledge`.
 
 These ROOT vectors do **not** include physical time limits. Leave **Catalogue
@@ -285,10 +355,19 @@ When live capture starts successfully, the GUI output log reports:
 Native pcap initialized on <interface>
 ```
 
-Open **Status / Diagnostics**, immediately beside **Ethernet Capture**, to view
-**Live Status** (capture throughput and decoder counters) and **FPGA triggerless
-diagnostics**. These displays continue updating during capture when another tab
-is selected.
+The **Ethernet Capture** tab shows **Live Status**, including the current run,
+chamber names, save folder, capture throughput, and decoder/non-empty-event counts.
+**Status / Diagnostics** contains the FPGA triggerless diagnostics. These displays
+continue updating during capture when another tab is selected.
+
+**Capture Controls** includes an optional maximum number of saved event trailers
+(default 10,000,000) and **CSM & Mezz status record** (default on, every 30 seconds).
+Select monitoring targets on the **Monitoring** page before starting a recorded
+capture; its CSV is saved in the run folder and stops with that capture. Status
+recording is disabled for internal-trigger capture and noise scans. The **High
+Voltage** button records an ON/OFF label in the run configuration and summary;
+it does not switch a hardware supply. Online Capture Setup retains its existing
+controls and acquisition settings.
 
 ## Troubleshooting
 

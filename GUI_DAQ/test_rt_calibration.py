@@ -202,7 +202,7 @@ class CalibrationUITests(unittest.TestCase):
 
     @unittest.skipUnless(ROOT_FILE.is_file(), 'local RT catalogue not available')
     def test_apply_updates_both_displays_and_rejects_invalid_replacement(self):
-        from GUI_DAQ_init import StartQT5
+        from openWindow import StartQT5
         from backend import Backend
         backend = Backend()
         geo_tabs = [SimpleNamespace(set_rt=Mock()), SimpleNamespace(set_rt=Mock())]

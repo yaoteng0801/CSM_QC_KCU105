@@ -45,6 +45,7 @@ struct Options {
     int ring_buffer_bytes = kDefaultRingBufferBytes;
     int dispatch_limit = kDefaultDispatchLimit;
     int stats_interval_ms = kDefaultStatsIntervalMs;
+    int max_trailers = 0;
 };
 
 struct CaptureContext {
@@ -52,6 +53,8 @@ struct CaptureContext {
     FILE *output = nullptr;
     std::vector<std::uint8_t> batch;
     std::uint64_t total_packets = 0;
+    std::uint64_t total_trailers = 0;
+    std::uint64_t max_trailers = 0;
     std::uint64_t lost_packets = 0;
     std::uint64_t total_bytes = 0;
     std::uint64_t analysis_dropped_chunks = 0;
@@ -59,6 +62,18 @@ struct CaptureContext {
     int last_packet = -1;
     bool file_error = false;
 };
+
+void count_written_trailers(CaptureContext &context, std::size_t offset) {
+    for (; offset + kWordSize <= context.batch.size(); offset += kWordSize) {
+        if ((context.batch[offset] >> 4) != 0xc) continue;
+        ++context.total_trailers;
+        if (context.max_trailers && context.total_trailers >= context.max_trailers) {
+            context.batch.resize(offset + kWordSize);
+            g_stop_requested = 1;
+            return;
+        }
+    }
+}
 
 void print_usage(const char *program) {
     std::fprintf(
@@ -71,7 +86,8 @@ void print_usage(const char *program) {
         "  --timeout-ms N\n"
         "  --ring-buffer-bytes N\n"
         "  --dispatch-limit N\n"
-        "  --stats-interval-ms N\n",
+        "  --stats-interval-ms N\n"
+        "  --max-trailers N (stop after N event trailer words)\n",
         program);
 }
 
@@ -128,6 +144,10 @@ bool parse_options(int argc, char **argv, Options &options) {
             }
         } else if (arg == "--stats-interval-ms") {
             if (!parse_positive_int(value, options.stats_interval_ms)) {
+                return false;
+            }
+        } else if (arg == "--max-trailers") {
+            if (!parse_positive_int(value, options.max_trailers)) {
                 return false;
             }
         } else {
@@ -225,6 +245,7 @@ void handle_packet(
     const pcap_pkthdr *header,
     const u_char *packet) {
     auto &context = *reinterpret_cast<CaptureContext *>(user);
+    if (g_stop_requested) return;
     const std::size_t caplen = header->caplen;
     if (caplen < kDataStart + kPostload + 2) {
         return;
@@ -249,7 +270,11 @@ void handle_packet(
     for (std::size_t offset = kDataStart; offset + kWordSize <= end;
          offset += kWordSize) {
         const auto *word = reinterpret_cast<const std::uint8_t *>(packet + offset);
-        if (!is_empty_word(word)) context.isolation.feed(word, context.batch);
+        if (is_empty_word(word)) continue;
+        const auto output_before = context.batch.size();
+        context.isolation.feed(word, context.batch);
+        count_written_trailers(context, output_before);
+        if (g_stop_requested) break;
     }
     context.total_bytes += context.batch.size() - before;
     if (header->len != header->caplen) context.isolation.packet_loss();
@@ -354,11 +379,12 @@ void emit_stats(pcap_t *handle, const CaptureContext &context, bool live) {
     }
     std::fprintf(
         stderr,
-        "MINIDAQ_STATS packets=%llu lost=%llu bytes=%llu "
+        "MINIDAQ_STATS packets=%llu trailers=%llu lost=%llu bytes=%llu "
         "analysis_dropped_chunks=%llu analysis_dropped_bytes=%llu "
         "isolated_dropped=%llu filtered_events=%llu preserved_events=%llu filter_rejected_events=%llu "
         "kernel_received=%u kernel_dropped=%u interface_dropped=%u\n",
         static_cast<unsigned long long>(context.total_packets),
+        static_cast<unsigned long long>(context.total_trailers),
         static_cast<unsigned long long>(context.lost_packets),
         static_cast<unsigned long long>(context.total_bytes),
         static_cast<unsigned long long>(context.analysis_dropped_chunks),
@@ -383,6 +409,7 @@ int main(int argc, char **argv) {
     }
 
     CaptureContext context;
+    context.max_trailers = static_cast<std::uint64_t>(options.max_trailers);
     if (!options.isolation_map.empty() && !context.isolation.load(options.isolation_map)) {
         std::fprintf(stderr, "MINIDAQ_ERROR invalid_isolation_map path=%s\n", options.isolation_map.c_str());
         return 2;
@@ -501,9 +528,17 @@ int main(int argc, char **argv) {
     }
 
     const auto before = context.batch.size();
-    context.isolation.finish(context.batch);
+    if (!(context.max_trailers && context.total_trailers >= context.max_trailers)) {
+        context.isolation.finish(context.batch);
+    }
+    count_written_trailers(context, before);
     context.total_bytes += context.batch.size() - before;
     flush_batch(context);
+    if (context.max_trailers && context.total_trailers >= context.max_trailers &&
+        !context.file_error) {
+        std::fprintf(stderr, "MINIDAQ_STATUS trailer_limit_reached total=%llu\n",
+                     static_cast<unsigned long long>(context.total_trailers));
+    }
     if (std::fflush(context.output) != 0) {
         std::fprintf(
             stderr,

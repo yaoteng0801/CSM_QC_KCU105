@@ -36,7 +36,20 @@ class pop_miniDAQ_setup(QtWidgets.QDialog):
             self.board_controls[name] = widget
             self.gridLayout.addRow(name, widget)
         miniDAQ_reg.register_changed.connect(self._refresh)
+        self.save_defaults_button = QtWidgets.QPushButton("Set as default")
+        self.save_defaults_button.setToolTip(
+            "Save the shared MiniDAQ settings for restoration after FPGA programming."
+        )
+        self.save_defaults_button.clicked.connect(self._save_defaults)
+        self.gridLayout.addRow(self.save_defaults_button)
         self.resize(600, 400)
+
+    def _save_defaults(self):
+        if not self.miniDAQ_reg.save_parameters():
+            QtWidgets.QMessageBox.warning(self, "Cannot save defaults", "MiniDAQ defaults could not be saved.")
+            return False
+        print(f"MiniDAQ defaults saved: {self.miniDAQ_reg.parameters_path}")
+        return True
 
     def _write_hex(self, address, name, widget):
         if widget.hasAcceptableInput():

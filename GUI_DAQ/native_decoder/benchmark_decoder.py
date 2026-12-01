@@ -42,6 +42,7 @@ COUNTER_FIELDS = (
     "triggers",
     "hits_total",
     "valid_events",
+    "non_empty_events",
     "decode_error_total",
     "err_event_id",
     "err_hit_count",

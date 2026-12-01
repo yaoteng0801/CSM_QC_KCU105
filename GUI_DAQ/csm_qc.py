@@ -59,11 +59,16 @@ BER_POLL_S = 2.0
 ERROR_CLEARS = 3  # PRBS and D-line errors are cleared and measured again this often before failing
 DLINE_STALL_S = 30.0
 MEZZ_RETRIES = 10
-MONITOR_INTERVAL_S = 5.0
-MONITOR_SCANS = 20
+MONITOR_INTERVAL_S = 3.0
+MONITOR_SCANS = 20  # Default; the operator sets it on the QC page.
 MONITOR_TIMEOUT_S = 1800.0
-CAPTURE_MIN_S, CAPTURE_MAX_S = 30.0, 60.0
+MONITOR_TIMEOUT_PER_SCAN_S = 90.0  # Longer runs get this much time per scan.
+CAPTURE_MIN_S, CAPTURE_MAX_S = 30.0, 60.0  # Defaults for the spectra run.
 CAPTURE_MIN_TRIGGERS = 20
+# The spectra run uses the Ethernet Capture page's "Triggered_internal" profile
+# (tab_capture.RUN_PROFILE_TRIGGERED_INTERNAL: internal trigger and test hits on).
+CAPTURE_RUN_PROFILE = 4
+CAPTURE_RUN_PROFILE_NAME = "Triggered_internal"
 
 _INDICATOR_NAMES = ("TDC config", "ASD config", "D-line lock")
 _INDICATOR_UNCHECKED = "background-color: lightgray; border: 1px solid black;"
@@ -103,6 +108,24 @@ class QcSettings:
     prbs_target: float = 1e-13
     dline_target: float = 1e-11
     asd_threshold: int = 114
+    monitor_scans: int = MONITOR_SCANS
+    capture_min_s: float = CAPTURE_MIN_S
+    capture_max_s: float = CAPTURE_MAX_S
+    capture_min_triggers: int = CAPTURE_MIN_TRIGGERS
+    # The operator's Skip boxes.  A skipped PRBS or BER monitor works as target 0: the
+    # configuration still runs.  A skipped monitoring or spectra run leaves the step out.
+    skip_prbs: bool = False
+    skip_dline: bool = False
+    skip_monitor: bool = False
+    skip_capture: bool = False
+
+    def skip_reason(self, test):
+        """Why a test is skipped, or "" when it runs.  test: prbs, dline, monitor or capture."""
+        if getattr(self, f"skip_{test}"):
+            return "skipped by the operator"
+        if test in ("prbs", "dline") and getattr(self, f"{test}_target") == 0:
+            return "target BER 0"
+        return ""
 
 
 def prbs_ber_limit(seconds, line_rate=PRBS_LINE_RATE_BPS):
@@ -343,7 +366,10 @@ class CsmQcRun:
         finally:
             sys.stdout = real_stdout
             self._tee.close()
-        self.ui.finished(self.verdict, self.failure, self.folder)
+        note = self.failure
+        if self.verdict == "PASS" and self.skipped_tests():
+            note = "Skipped: " + ", ".join(self.skipped_tests()) + "."
+        self.ui.finished(self.verdict, note, self.folder)
 
     def _run_step(self, key, name, current):
         """Run one step.  After a failure the hardware is made safe and the operator may redo it."""
@@ -428,23 +454,25 @@ class CsmQcRun:
         while self.tabs.lpgbt._link_ready_poll is not None and self.clock() < deadline:
             yield from self._sleep(0.1)
 
-    def _step_master(self):
-        self.tabs.lpgbt.load_lpgbt(WHICH_CSM, 1)
+    def _load_lpgbt(self, is_master):
+        # load_lpgbt retries twice itself and returns False when every attempt failed.
+        if self.tabs.lpgbt.load_lpgbt(WHICH_CSM, is_master) is False:
+            raise QcFailure(f"CSM{WHICH_CSM} {'master' if is_master else 'slave'} lpGBT "
+                            "configuration failed after 3 attempts (see the log).")
         yield from self._wait_for_link_poll()
 
+    def _step_master(self):
+        yield from self._load_lpgbt(1)
+
     def _step_slave(self):
+        # Upstream c374269 dropped the "Enable slave link" checkbox; the page's slave Load
+        # button enables the link itself.  QC still disables it first, as the procedure says.
         lpgbt = self.tabs.lpgbt
-        checkbox = lpgbt.uplink_status_component[WHICH_CSM * 2 + 1]
-        # Send the disable even when the box already looks unchecked.
-        blocked = checkbox.blockSignals(True)
-        checkbox.setChecked(False)
-        checkbox.blockSignals(blocked)
-        lpgbt.slave_control(WHICH_CSM, Qt.Unchecked)
-        yield from self._sleep(0.5)
-        checkbox.setChecked(True)  # The checkbox's own handler sends the enable.
-        yield from self._sleep(0.5)
-        lpgbt.load_lpgbt(WHICH_CSM, 0)
-        yield from self._wait_for_link_poll()
+        for state, action in ((Qt.Unchecked, "disable"), (Qt.Checked, "enable")):
+            if lpgbt.slave_control(WHICH_CSM, state) is False:
+                raise QcFailure(f"Could not {action} the CSM{WHICH_CSM} slave link (see the log).")
+            yield from self._sleep(0.5)
+        yield from self._load_lpgbt(0)
 
     def _links_ready(self):
         uplink, downlink = self.hw.read_links()
@@ -532,6 +560,7 @@ class CsmQcRun:
     # ----------------------------------------------------------------- step 4
     def _step_prbs(self):
         target = self.settings.prbs_target
+        skipped = self.settings.skip_reason("prbs")
         uplinks = self.hw.uplink_count()
         for selection in (PRBS_NONE, PRBS_31):
             self._prbs_active = True
@@ -540,11 +569,10 @@ class CsmQcRun:
             yield from self._sleep(1.0)
 
         link_mask = (1 << MASTER_LINK) | (1 << SLAVE_LINK)
-        if target == 0:
+        if skipped:
             # The pattern was switched as normal; the lock check and measurement are skipped.
-            self.results["prbs"] = {"skipped": True}
-            self.flags.append("PRBS measurement skipped (target BER 0); the pattern was switched as normal.")
-            self._say("PRBS target BER is 0: measurement skipped.")
+            self._record_skip("prbs", "PRBS measurement", skipped,
+                              "; the pattern was switched as normal")
         else:
             # The checker only locks after a counter reset once the pattern is running.
             deadline = self.clock() + PRBS_LOCK_TIMEOUT_S
@@ -567,7 +595,12 @@ class CsmQcRun:
             self.tabs.lpgbt.fpga_physical_rx_reset()
             yield from self._sleep(1.0)
         yield from self._require_links()
-        return "skipped" if target == 0 else None
+        return "skipped" if skipped else None
+
+    def _record_skip(self, key, what, reason, note=""):
+        self.results[key] = {"skipped": True, "reason": reason}
+        self.flags.append(f"{what} skipped ({reason}){note}.")
+        self._say(f"{what} skipped: {reason}.")
 
     def _measure_prbs(self, uplinks, link_mask, target):
         """Measure until the BER limit reaches the target.
@@ -630,7 +663,16 @@ class CsmQcRun:
         mezz.check_all_checkboxes(WHICH_CSM, Qt.Checked)
         mezz.check_all_checkboxes(1 - WHICH_CSM, Qt.Unchecked)
         yield from self._sleep(0)
-        mezz.mezz_scan()
+        # "auto" scans just the checked boxes. The operator's mode may expect a test
+        # chamber's mezzanines and then ask its own question; QC asks below instead.
+        previous_method = getattr(mezz, "_scan_selection_method", None)
+        if previous_method is not None:
+            mezz.set_scan_selection_method("auto")
+        try:
+            mezz.mezz_scan()
+        finally:
+            if previous_method is not None:
+                mezz.set_scan_selection_method(previous_method)
         selected = self._selected_mezz()
         if not selected:
             return ["no mezzanine detected"]
@@ -697,10 +739,9 @@ class CsmQcRun:
         without any reset; errors after ERROR_CLEARS clears fail the step.
         """
         target = self.settings.dline_target
-        if target == 0:
-            self.results["dline_ber"] = {"skipped": True}
-            self.flags.append("BER monitor skipped (target BER 0).")
-            self._say("BER monitor target BER is 0: measurement skipped.")
+        skipped = self.settings.skip_reason("dline")
+        if skipped:
+            self._record_skip("dline_ber", "BER monitor", skipped)
             return "skipped"
         tdcs = [WHICH_CSM * MEZZ_PER_CSM + mezz for mezz in self._selected_mezz()]
         start = {tdc: self.hw.read_ber(tdc) for tdc in tdcs}
@@ -765,6 +806,11 @@ class CsmQcRun:
 
     # ----------------------------------------------------------------- step 8
     def _step_monitor(self):
+        skipped = self.settings.skip_reason("monitor")
+        if skipped:
+            self._record_skip("monitor", "Monitoring", skipped)
+            return "skipped"
+        scans_wanted = self.settings.monitor_scans
         monitor = self.tabs.monitor
         saved_interval = monitor.interval.value()
         saved_folder = monitor.lineEdit_csv_directory.text()
@@ -786,28 +832,29 @@ class CsmQcRun:
         monitor.csm.checkbox_list[WHICH_CSM].setChecked(True)
         monitor.csm.checkbox_list[1 - WHICH_CSM].setChecked(False)
         monitor.mezz.select_scanned_mezz(self.tabs.mezz.selected_mezz_indices())
-        monitor.scan_limit = MONITOR_SCANS
+        monitor.scan_limit = scans_wanted
         monitor.start()
         if monitor.worker is None:
             raise QcFailure("Monitoring did not start; see the log.")
 
-        deadline = self.clock() + MONITOR_TIMEOUT_S
+        deadline = self.clock() + max(MONITOR_TIMEOUT_S, scans_wanted * MONITOR_TIMEOUT_PER_SCAN_S)
         while monitor.worker is not None:
             if self.clock() >= deadline:
-                raise QcFailure(f"Monitoring did not finish {MONITOR_SCANS} scans.")
+                raise QcFailure(f"Monitoring did not finish {scans_wanted} scans.")
             self.ui.status(f"Monitoring: {monitor.status.text()}")
             yield from self._sleep(0.5)
 
         csv_path = str(monitor.csv_path)
         with open(csv_path, newline="") as stream:
             scans = sum(1 for _row in csv.DictReader(stream))
-        if scans < MONITOR_SCANS:
-            raise QcFailure(f"Monitoring finished only {scans}/{MONITOR_SCANS} scans.")
+        if scans < scans_wanted:
+            raise QcFailure(f"Monitoring finished only {scans}/{scans_wanted} scans.")
         monitor.plot_csv()
         png_path = os.path.splitext(csv_path)[0] + ".png"
         if not os.path.isfile(png_path):
             self.flags.append("The monitoring plot was not saved.")
         self.results["monitor_csv"] = os.path.basename(csv_path)
+        self.results["monitor_scans"] = scans
         self.flags.extend(monitor_flags(
             csv_path, monitor.mezz.get_monitor_limits(),
             monitor.csm._monitor_metrics(), monitor.csm._monitor_limits))
@@ -828,9 +875,11 @@ class CsmQcRun:
         saved_folder = capture.edit_outdir.text()
         saved_preflight = capture._daq_preflight_callback
         saved_fit_only = adc.chk_fit_only.isChecked()
+        saved_profile = capture.selected_run_profile()
         backend.decode_status.connect(self._on_snapshot)
 
         def restore():
+            self._set_run_profile(saved_profile)
             backend.decode_status.disconnect(self._on_snapshot)
             capture.edit_outdir.setText(saved_folder)
             capture._save_settings()
@@ -849,6 +898,25 @@ class CsmQcRun:
             capture._plot_selection_callback(
                 capture.run_plot_live_labels() | {"ADC overall"},
                 capture.run_plot_save_labels())
+        if not self._set_run_profile(CAPTURE_RUN_PROFILE):
+            raise QcFailure(f"Could not set the capture to {CAPTURE_RUN_PROFILE_NAME}; see the log.")
+
+    def _set_run_profile(self, profile):
+        """Select a run profile on the capture page, which writes its run-mode registers.
+
+        Return whether the page reports that profile afterwards: it falls back to the previous
+        profile when the register write fails.
+        """
+        capture = self.tabs.capture
+        combo = capture.combo_acquisition_mode
+        index = combo.findData(profile)
+        if index < 0:
+            return False
+        if combo.currentIndex() == index:
+            capture._on_acquisition_mode_changed(index)  # Write the registers anyway.
+        else:
+            combo.setCurrentIndex(index)  # The page's own handler writes them.
+        return capture.selected_run_profile() == profile
 
     def _flag_geometry_mismatch(self):
         unassigned, disabled = self.tabs.tdc_mismatch()[:2]
@@ -858,6 +926,12 @@ class CsmQcRun:
             self.flags.append(f"TDCs in Geometry but not enabled: {disabled}")
 
     def _step_capture(self):
+        skipped = self.settings.skip_reason("capture")
+        if skipped:
+            self._record_skip("capture", "Spectra run", skipped)
+            return "skipped"
+        settings = self.settings
+        min_triggers = settings.capture_min_triggers
         capture, backend, adc = self.tabs.capture, self.tabs.backend, self.tabs.adc
         tdcs = [WHICH_CSM * MEZZ_PER_CSM + mezz for mezz in self._selected_mezz()]
         self._flag_geometry_mismatch()
@@ -880,7 +954,8 @@ class CsmQcRun:
             self.ui.status(f"Capture: {elapsed:.0f} s, {triggers} triggers")
             if self._tdc_errors(snapshot, tdcs):
                 break
-            if elapsed >= CAPTURE_MAX_S or (elapsed >= CAPTURE_MIN_S and triggers >= CAPTURE_MIN_TRIGGERS):
+            if elapsed >= settings.capture_max_s or (
+                    elapsed >= settings.capture_min_s and triggers >= min_triggers):
                 break
 
         capture.stop()  # Publishes the final counts and the final histograms.
@@ -895,9 +970,14 @@ class CsmQcRun:
             raise QcFailure("ADC plots show errors: " + ", ".join(
                 f"TDC {tdc:02d} err={count}" for tdc, count in sorted(errors.items())) + ".")
         triggers = int(getattr(snapshot, "triggers", 0))
-        if triggers < CAPTURE_MIN_TRIGGERS:
+        if triggers < min_triggers:
             raise QcFailure(f"Only {triggers} triggers in {elapsed:.0f} s; "
-                            f"need at least {CAPTURE_MIN_TRIGGERS}.")
+                            f"need at least {min_triggers}.")
+        no_hits = [tdc for tdc, count in self.results["capture"]["hits_in_adc_plot_by_tdc"].items()
+                   if count == 0]
+        if no_hits:
+            raise QcFailure(f"No hits in the ADC plot of TDC {', '.join(f'{tdc:02d}' for tdc in no_hits)} "
+                            f"({triggers} triggers).")
         if len(plots) < len(tdcs):
             raise QcFailure(f"Saved only {len(plots)} of {len(tdcs)} ADC plots.")
 
@@ -906,15 +986,13 @@ class CsmQcRun:
         overflow = getattr(snapshot, "overflow_cnt", None)
         hits = {tdc: int(histograms[tdc].sum()) for tdc in tdcs} if histograms is not None else {}
         self.results["capture"] = {
+            "run_profile": CAPTURE_RUN_PROFILE_NAME,
             "seconds": round(elapsed, 1),
             "triggers": int(getattr(snapshot, "triggers", 0)),
             "hits_total": int(getattr(snapshot, "hits_total", 0)),
             "hits_in_adc_plot_by_tdc": hits,
             "plots_saved": len(plots),
         }
-        no_hits = [tdc for tdc, count in hits.items() if count == 0]
-        if no_hits:
-            self.flags.append(f"TDCs with no hits in the ADC plot: {no_hits}")
         if overflow is not None:
             overflowed = {tdc: int(overflow[tdc]) for tdc in tdcs if int(overflow[tdc])}
             if overflowed:
@@ -924,6 +1002,26 @@ class CsmQcRun:
             self.flags.append(f"Total decode errors in the run: {total}")
 
     # ----------------------------------------------------------------- report
+    _TEST_NAMES = (("prbs", "PRBS"), ("dline", "BER monitor"), ("monitor", "Monitoring"),
+                   ("capture", "Spectra run"))
+
+    def skipped_tests(self):
+        """{test name: reason} for every test the settings skip."""
+        reasons = {name: self.settings.skip_reason(key) for key, name in self._TEST_NAMES}
+        return {name: reason for name, reason in reasons.items() if reason}
+
+    def _test_text(self, key, text):
+        reason = self.settings.skip_reason(key)
+        return f"skipped ({reason})" if reason else text
+
+    def _target_text(self, key):
+        return self._test_text(key, f"{getattr(self.settings, f'{key}_target'):.1e}")
+
+    def _capture_text(self):
+        settings = self.settings
+        return (f"{CAPTURE_RUN_PROFILE_NAME}, {settings.capture_min_s:g} to {settings.capture_max_s:g} s, "
+                f"at least {settings.capture_min_triggers} triggers")
+
     def _write_report(self, started):
         settings = self.settings
         report = {
@@ -937,6 +1035,11 @@ class CsmQcRun:
             "prbs_target_ber": settings.prbs_target,
             "dline_target_ber": settings.dline_target,
             "asd_main_threshold": settings.asd_threshold,
+            "monitor_scans": settings.monitor_scans,
+            "spectra_run": {"min_seconds": settings.capture_min_s,
+                            "max_seconds": settings.capture_max_s,
+                            "min_triggers": settings.capture_min_triggers},
+            "skipped": self.skipped_tests(),
             "steps": self.step_log,
             "results": self.results,
             "flags": self.flags,
@@ -951,10 +1054,16 @@ class CsmQcRun:
             f"Started:       {report['started']}",
             f"Finished:      {report['finished']}",
             f"Bitstream:     {settings.bitstream}",
-            f"Targets:       PRBS BER {settings.prbs_target:.1e}, D-line BER {settings.dline_target:.1e}, "
-            f"ASD main threshold {settings.asd_threshold}",
+            f"Targets:       PRBS BER {self._target_text('prbs')}, "
+            f"D-line BER {self._target_text('dline')}, ASD main threshold {settings.asd_threshold}",
+            f"Monitoring:    {self._test_text('monitor', f'{settings.monitor_scans} scans')}",
+            f"Spectra run:   {self._test_text('capture', self._capture_text())}",
             f"PRBS BER uses a line rate of {PRBS_LINE_RATE_BPS:.3g} bit/s.",
         ]
+        skipped = self.skipped_tests()
+        if skipped:
+            lines.append("Skipped:       " + "; ".join(f"{name} ({reason})"
+                                                        for name, reason in skipped.items()))
         if self.failure:
             lines.append(f"Reason:        {self.failure}")
         lines += ["", "Steps:"]

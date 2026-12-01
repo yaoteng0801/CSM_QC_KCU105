@@ -170,3 +170,24 @@ class RTCalibrationWidget(QtWidgets.QWidget):
     def _rt_options_changed(self):
         self._update_rt_range_controls()
 
+    def apply_chamber_name_from_settings(self) -> bool:
+        """Apply this geometry's catalogue RT when Express selects mezzanines."""
+        if self.chamber_id not in (0, 1):
+            return False
+        self.settings.sync()
+        name = self.settings.value(
+            f"run/test_chamber_{self.chamber_id + 1}", "", type=str
+        ).strip()
+        if not name:
+            return False  # An empty chamber must not disable an existing RT.
+        name = name.translate(str.maketrans(
+            "abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        ))
+        if (len(name) < 3 or not all("A" <= letter <= "Z" for letter in name[:3])
+                or "/" in name or "\\" in name):
+            print(f"[RT] Chamber {self.chamber_id}: invalid catalogue chamber name {name!r}")
+            return False
+        self.edit_rtfile.setText(os.path.join(
+            "..", "..", "mdtphase2_ref", "IIC_catalogues", "rt_catalogue", name[:3], f"{name}.root"
+        ))
+        return self._apply_rt_selection()

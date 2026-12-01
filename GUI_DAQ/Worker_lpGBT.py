@@ -31,8 +31,9 @@ class Worker_lpGBT(QObject):
         self.eth = eth
 
 
-    def load_lpgbt_config(self,which_csm, is_master):
+    def load_lpgbt_config(self,which_csm, is_master, *, require_verified=False):
         load_success = False
+        self.last_config_verified = False
         if is_master:
             filename = "lpgbt_master_reg.csv"
             lpgbt_addr = 117
@@ -150,6 +151,13 @@ class Worker_lpGBT(QObject):
                     "these writes may still have succeeded."
                     % (no_reply_transaction_count, transaction_count)
                 )
+                # A slave in the Express setup must prove that its writes were
+                # received; otherwise the caller needs to reset and retry.
+                # Preserve bootstrap tolerance for the master and manual load.
+                if require_verified:
+                    print("lpGBT configuration is unverified; retry required.")
+                else:
+                    load_success = True
             else:
                 print(
                     "lpGBT configuration verification succeeded: %s writable "
@@ -157,6 +165,7 @@ class Worker_lpGBT(QObject):
                     % (writable_register_count, transaction_count)
                 )
                 load_success = True
+                self.last_config_verified = True
 
         self.finished.emit()
         return load_success

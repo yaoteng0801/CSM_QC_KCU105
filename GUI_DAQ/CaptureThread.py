@@ -48,6 +48,9 @@ class CaptureThread(QtCore.QThread):
         analysis_q: "queue.Queue[bytes]",
         parent: Optional[QtCore.QObject] = None,
         isolation_map_path: Optional[str] = None,
+        *,
+        trailer_limit_enabled: bool = False,
+        trailer_limit_count: Optional[int] = None,
     ):
         super().__init__(parent)
         self.dev = dev
@@ -55,6 +58,8 @@ class CaptureThread(QtCore.QThread):
         self.out_path = out_path
         self.analysis_q = analysis_q
         self.isolation_map_path = isolation_map_path
+        self._trailer_limit_enabled = bool(trailer_limit_enabled)
+        self._trailer_limit_count = max(0, int(trailer_limit_count or 0))
 
         self._stop = False
         self._process: Optional[subprocess.Popen] = None
@@ -78,6 +83,16 @@ class CaptureThread(QtCore.QThread):
         if process is not None and process.poll() is None:
             try:
                 process.send_signal(signal.SIGINT)
+            except ProcessLookupError:
+                pass
+
+    def force_stop(self):
+        """Kill a native helper that did not exit after the graceful stop."""
+        self._stop = True
+        process = self._process
+        if process is not None and process.poll() is None:
+            try:
+                process.kill()
             except ProcessLookupError:
                 pass
 
@@ -155,7 +170,12 @@ class CaptureThread(QtCore.QThread):
                 self._last_kernel_dropped = kernel_drops
             return
 
-        if line.startswith("MINIDAQ_STATUS started"):
+        if line.startswith("MINIDAQ_STATUS trailer_limit_reached"):
+            self.message.emit(
+                f"[INFO] Maximum trailer count reached ({self._trailer_limit_count}); "
+                "stopping capture.\n"
+            )
+        elif line.startswith("MINIDAQ_STATUS started"):
             self.message.emit(f"Native pcap initialized on {self.dev}\n")
             kind = "filtered triggerless data" if self.isolation_map_path else "raw data"
             self.message.emit(f"Writing {kind} to: {self.out_path}\n")
@@ -201,6 +221,14 @@ class CaptureThread(QtCore.QThread):
             "--output",
             self.out_path,
         ]
+        if self._trailer_limit_enabled and self._trailer_limit_count > 0:
+            if self._helper_supports_option(helper, "--max-trailers") is not True:
+                self.message.emit(
+                    "[ERROR] Native capture helper needs rebuilding for the trailer limit. Run:\n"
+                    f"  make -C {os.path.dirname(helper)}\n"
+                )
+                return None
+            command.extend(["--max-trailers", str(self._trailer_limit_count)])
         if self.isolation_map_path:
             command.extend(["--isolation-map", self.isolation_map_path])
         try:
@@ -238,6 +266,9 @@ class CaptureThread(QtCore.QThread):
                 line=self._handle_native_line,
                 sink=sink,
                 should_stop=lambda: self._stop,
+                max_trailers=(
+                    self._trailer_limit_count if self._trailer_limit_enabled else 0
+                ),
             )
         except Exception as error:
             self.message.emit(
@@ -247,6 +278,22 @@ class CaptureThread(QtCore.QThread):
             return
         if return_code != 0 and not self._stop:
             self.message.emit(f"[ERROR] Native capture exited with code {return_code}\n")
+
+    @staticmethod
+    def _helper_supports_option(helper: str, option: str) -> Optional[bool]:
+        """Return whether a helper advertises an option, or None if probing fails."""
+        try:
+            result = subprocess.run(
+                [helper, "--help"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return str(option) in (result.stdout or "")
 
     def run(self):
         if IS_WINDOWS:

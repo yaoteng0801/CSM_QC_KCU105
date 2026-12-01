@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from functools import wraps
 import math
 import threading
+import time
 
 from JTAGTAPController import JTAGTAPController
 from SCA_share import SCA_share
@@ -23,6 +24,10 @@ from ethernet_control_protocol import (
 
 LPGBT_V1_LAST_WRITABLE_REGISTER = 0x14F
 SCA_REPLY_LENGTH = 9
+SCA_ADC_SAMPLE_COUNT = 3
+SCA_REPLY_RETRY_DELAY_S = 0.001
+LPGBT_ADC_TIMEOUT_S = 0.050
+LPGBT_ADC_POLL_INTERVAL_S = 0.001
 _fallback_locks_guard = threading.Lock()
 _fallback_locks = {}
 _sca_retry_context = threading.local()
@@ -505,6 +510,47 @@ def SCA_connect(eth, sca_enable, which_csm, sca_address, verbose=0):
 
 
 @ethernet_locked
+def SCA_connect_checked(eth, get_transID, sca_enable, which_csm, sca_address=0,
+                        reply_attempts=10):
+    """Connect, then require a matched read reply from each selected SCA.
+
+    Legacy firmware can deliver HDLC control frames as transaction-zero
+    replies after CONNECT. Probe with a side-effect-free CRD read until the
+    command path is usable, before any JTAG/GPIO writes are attempted.
+    """
+    mask = int(sca_enable)
+    if mask <= 0 or mask > 0xF or reply_attempts < 1:
+        raise ValueError("SCA connection requires a nonzero 4-bit mask and positive attempts")
+    SCA_connect(eth, mask, which_csm, sca_address)
+    # Probe separately: a good response from one SCA must not hide an
+    # unmatched link reply from another member of the broadcast mask.
+    for sca in range(4):
+        if not mask & (1 << sca):
+            continue
+        for attempt in range(1, reply_attempts + 1):
+            try:
+                SCA_config(
+                    eth, sca_enable=1 << sca, which_csm=which_csm,
+                    sca_address=sca_address, transID=get_transID(),
+                    channel=SCA_share.CR_CHANNEL, datalen=1,
+                    command=SCA_share.CTRL_R_CRD, data=0,
+                    reply_attempts=1,
+                )
+            except SCAReplyMismatchError as exc:
+                if attempt == reply_attempts:
+                    raise SCAReplyMismatchError(
+                        f"CSM{which_csm} SCA{sca} connection not verified after "
+                        f"{reply_attempts} read probes: {exc}"
+                    ) from exc
+                _report_sca_retry(
+                    f"CSM{which_csm} SCA{sca} startup read mismatch "
+                    f"({attempt}/{reply_attempts}); retrying read-only probe"
+                )
+            else:
+                break
+
+
+@ethernet_locked
 def SCA_start_reset(eth, sca_enable, which_csm, sca_address, verbose=0):
     response = eth.request(
         SCA_RESET, target=int(which_csm), subtarget=int(sca_enable) & 0xF,
@@ -656,3 +702,102 @@ def read_TMS(self, which_csm):
             self.eth, 0b0010, which_csm, 0, self.get_transID(),
             SCA_share.JTAG_CHANNEL, 2, command, 0,
         )
+
+def lpgbt_wait_adc_result(
+    eth, lpgbt_addr, which_csm, timeout_s=LPGBT_ADC_TIMEOUT_S,
+    poll_interval_s=LPGBT_ADC_POLL_INTERVAL_S,
+):
+    """Poll the lpGBT ADC status until a complete 10-bit conversion is ready."""
+    deadline = time.monotonic() + max(float(timeout_s), 0.001)
+    last_state = "no valid status reply"
+    while True:
+        readback = lpgbt_read(
+            eth,
+            lpgbt_addr=lpgbt_addr,
+            reg_addr=LpgbtRegisterMapV1.ADCSTATUSH.address,
+            nb_to_be_read=2,
+            verbose=False,
+            which_csm=which_csm,
+        )
+        if isinstance(readback, list) and len(readback) == 2:
+            status_high, status_low = readback
+            busy = (
+                status_high & LpgbtRegisterMapV1.ADCSTATUSH.ADCBUSY.bit_mask
+            ) >> LpgbtRegisterMapV1.ADCSTATUSH.ADCBUSY.offset
+            done = (
+                status_high & LpgbtRegisterMapV1.ADCSTATUSH.ADCDONE.bit_mask
+            ) >> LpgbtRegisterMapV1.ADCSTATUSH.ADCDONE.offset
+            adc_value = (
+                ((status_high & LpgbtRegisterMapV1.ADCSTATUSH.ADCVALUE.bit_mask)
+                 >> LpgbtRegisterMapV1.ADCSTATUSH.ADCVALUE.offset) << 8
+            ) | (
+                (status_low & LpgbtRegisterMapV1.ADCSTATUSL.ADCVALUE.bit_mask)
+                >> LpgbtRegisterMapV1.ADCSTATUSL.ADCVALUE.offset
+            )
+            last_state = f"busy={busy}, done={done}, adc={adc_value}"
+            if done and not busy:
+                if not 0 <= adc_value <= 1023:
+                    raise RuntimeError(f"lpGBT ADC result out of range: {adc_value}")
+                return adc_value
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"lpGBT ADC conversion timeout ({last_state})")
+        time.sleep(min(max(float(poll_interval_s), 0.0), remaining))
+
+def SCA_adc_read(
+    eth, *, sca_enable, which_csm, sca_address, next_trans_id, mux_data,
+    settle_s=SCA_REPLY_RETRY_DELAY_S, sample_count=SCA_ADC_SAMPLE_COUNT,
+):
+    """Select an SCA ADC input, allow it to settle, and return a median sample."""
+    with ethernet_exclusive_session(eth):
+        channel, error, _ = SCA_config(
+            eth,
+            sca_enable=sca_enable,
+            which_csm=which_csm,
+            sca_address=sca_address,
+            transID=next_trans_id(),
+            channel=SCA_share.ADC_CHANNEL,
+            datalen=4,
+            command=SCA_share.ADC_W_MUX,
+            data=mux_data,
+            wait=settle_s,
+        )
+        if channel != SCA_share.ADC_CHANNEL or error != 0:
+            raise RuntimeError(
+                f"SCA ADC MUX selection failed (ch={channel}, err={error})"
+            )
+
+        count = max(1, int(sample_count))
+        if count % 2 == 0:
+            count += 1
+        samples = []
+        for _ in range(count):
+            channel, error, adc = SCA_config(
+                eth,
+                sca_enable=sca_enable,
+                which_csm=which_csm,
+                sca_address=sca_address,
+                transID=next_trans_id(),
+                channel=SCA_share.ADC_CHANNEL,
+                datalen=4,
+                command=SCA_share.ADC_GO,
+                data=SCA_share.ADC_GO_DATA,
+            )
+            if (
+                channel != SCA_share.ADC_CHANNEL
+                or error != 0
+                or not isinstance(adc, int)
+                or not 0 <= adc <= 4095
+            ):
+                raise RuntimeError(
+                    f"invalid SCA ADC readback (ch={channel}, err={error}, adc={adc})"
+                )
+            samples.append(adc)
+        samples.sort()
+        return samples[len(samples) // 2]
+
+
+
+def next_sca_trans_id(current):
+    return next_sca_transaction_id(current)

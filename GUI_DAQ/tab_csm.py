@@ -1,3 +1,4 @@
+from pop_csm_live import pop_csm_live
 from PyQt5 import QtCore, QtGui, QtWidgets
 from sca_transaction_ids import next_sca_transaction_id
 from csm_monitor_limits import CSMLimitsDialog, default_bounds, latest_csv_values
@@ -504,3 +505,21 @@ class tab_csm(object):
                        self.pushButton_CSM_limits, self.pushButton_CSM_test, *self.checkbox_list):
             widget.setEnabled(enabled)
         self.spinBox_CSM_scan_count.setEnabled(enabled and self.checkBox_CSM_count_limit.isChecked())
+
+    def open_live_selector(self):
+        if getattr(getattr(self, 'combined_monitor', None), 'worker', None) is not None:
+            QtWidgets.QMessageBox.information(
+                self.combined_monitor.parent, 'Monitoring busy', 'Stop the combined run before opening a live monitor.'
+            )
+            return
+        dialog = getattr(self, '_live_selector_dialog', None)
+        if dialog is None:
+            dialog = pop_csm_live(self)
+            dialog.setAttribute(QtCore.Qt.WA_DeleteOnClose)
+            dialog.destroyed.connect(
+                lambda _=None: setattr(self, '_live_selector_dialog', None)
+            )
+            self._live_selector_dialog = dialog
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()

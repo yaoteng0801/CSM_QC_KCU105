@@ -58,6 +58,7 @@ class JTAGDebugWorker(QtCore.QThread):
         # Keep selection, writes and readback together even while background
         # monitoring uses the same Ethernet connection.
         with ethernet_exclusive_session(controller.eth):
+            controller._connect_mezz_scas(which_csm)
             SCA_clk_div(eth=controller.eth, transID=controller.get_transID(),
                         sca_enable=0b0010, which_csm=which_csm, data=self.divider, verbose=False)
             controller.SCA_GPIO_init(which_csm=which_csm, verbose=False)

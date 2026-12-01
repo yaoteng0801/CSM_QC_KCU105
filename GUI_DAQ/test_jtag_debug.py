@@ -21,6 +21,9 @@ class JTAGDebugTests(unittest.TestCase):
         cls.app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
 
     def setUp(self):
+        connect_patch = patch("tab_mezz.SCA_connect_checked")
+        self.connect = connect_patch.start()
+        self.addCleanup(connect_patch.stop)
         self.controller = object.__new__(tab_mezz)
         self.controller.eth = object()
         self.controller.get_transID = Mock(return_value=2)

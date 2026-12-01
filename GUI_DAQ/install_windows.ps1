@@ -82,4 +82,4 @@ if (-not $SkipTests) {
 
 Write-Host ""
 Write-Host "Done. Start the GUI with:"
-Write-Host "  $py $(Join-Path $root 'GUI_DAQ_init.py')"
+Write-Host "  $py $(Join-Path $root 'openWindow.py')"

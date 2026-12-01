@@ -11,6 +11,22 @@ from pop_single_mezz import pop_single_mezz
 from pop_mezz_setup import pop_mezz_setup
 from pop_jtag_debug import JTAGDebugDialog
 from sca_transaction_ids import next_sca_transaction_id
+from SequentialWorker import SequentialManager
+from mezz_yaml import apply_mezz_yaml, load_mezz_yaml
+from sum_file_handler import sum_file_handler
+from sync_utils import (
+    ListenerSet,
+    set_checkbox_checked,
+    set_indicator_state,
+    set_line_edit_text,
+    set_widget_stylesheet,
+)
+
+import os
+import time
+
+CAPTURE_SETTINGS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "capture_settings.ini")
+REFERENCE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "mdtphase2_ref"))
 
 
 class tab_mezz(object):
@@ -28,7 +44,24 @@ class tab_mezz(object):
         for i in range(self.CSM_per_MiniDAQ):
             self.CSM_list.append(CSMreg())
         self._geometry_sync_callback = None
+        self._geometry_load_callback = None
+        self._scan_selection_method = "chamber-depend"
+        self._csm_reload_callback = None
         self._suspend_geometry_sync = False
+        self._last_mezz_scan_failed_checked = []
+        self._one_tap_manager = None
+        self._one_tap_buttons = []
+        self._one_tap_enabled_states = {}
+        self._one_tap_inputs_disabled = False
+        self._tdc_input_restore_masks = {}
+        self.spec_file = ""
+        self.mezz_indicator_listeners = ListenerSet()
+        self.checkbox_state_listeners = ListenerSet()
+        self.checkbox_style_listeners = ListenerSet()
+        self.check_all_state_listeners = ListenerSet()
+        self.spec_file_listeners = ListenerSet()
+        self.use_spec_listeners = ListenerSet()
+        self.asd_main_thr_listeners = ListenerSet()
         
         
 
@@ -114,7 +147,7 @@ class tab_mezz(object):
                 checkbox.setChecked(self.CSM_list[which_csm].TDC_enable[0][mezz] == '1')
                 checkbox.stateChanged.connect(
                     lambda state, which_csm=which_csm, idx=mezz:
-                    self.update_TDC_enable(which_csm, idx, state)
+                    self._on_checkbox_state_changed(which_csm, idx, state)
                 )
                 single_csm_checkboxes.append(checkbox)
                 mezz_layout.addWidget(checkbox)
@@ -156,7 +189,29 @@ class tab_mezz(object):
             button = QtWidgets.QPushButton(text)
             button.setMinimumHeight(30)
             button.clicked.connect(slot)
+            self._one_tap_buttons.append(button)
             return button
+
+        yaml_group = QtWidgets.QGroupBox("TDC/ASD YAML Configuration")
+        yaml_layout = QtWidgets.QGridLayout(yaml_group)
+        self.use_spec = QtWidgets.QCheckBox("Use another TDC/ASD config")
+        self.use_spec.toggled.connect(self._on_use_spec_toggled)
+        yaml_layout.addWidget(self.use_spec, 0, 0, 1, 3)
+
+        self.spec_file_box = QtWidgets.QLineEdit()
+        self.spec_file_box.setPlaceholderText("Select a .yml or .yaml configuration")
+        self.spec_file_box.textChanged.connect(self._on_spec_file_text_changed)
+        yaml_layout.addWidget(self.spec_file_box, 1, 0, 1, 2)
+
+        self.yml_browse = action_button("Browse…", self.open_yml_dialog)
+        yaml_layout.addWidget(self.yml_browse, 1, 1)
+        self.pushButton_apply_yaml = action_button(
+            "Apply YAML settings", self.apply_selected_settings
+        )
+        yaml_layout.addWidget(self.pushButton_apply_yaml, 2, 0, 1, 3)
+        controls_layout.addWidget(yaml_group)
+        self._one_tap_buttons.extend((self.use_spec, self.spec_file_box))
+        self._update_yaml_controls(False)
 
         control_group = QtWidgets.QGroupBox("Controls")
         control_layout = QtWidgets.QGridLayout(control_group)
@@ -171,74 +226,79 @@ class tab_mezz(object):
         )
         control_layout.addWidget(self.pushButton_reset_status, 1, 0, 1, 2)
 
+        self.pushButton_one_tap_setup = action_button(
+            "one tap setup",
+            self.oneTap_setup,
+        )
+        self.pushButton_one_tap_setup.setToolTip(
+            "Scan and configure all detected mezzanines in a safe sequence."
+        )
+        control_layout.addWidget(self.pushButton_one_tap_setup, 2, 0, 1, 2)
+
         self.pushButton_scanID = action_button("Run Mezz Scan", self.mezz_scan)
-        control_layout.addWidget(self.pushButton_scanID, 2, 0, 1, 2)
+        control_layout.addWidget(self.pushButton_scanID, 3, 0, 1, 2)
 
         self.pushButton_write_TDC_all = action_button(
             "Program Selected TDCs",
             self.write_TDC_all,
         )
-        control_layout.addWidget(self.pushButton_write_TDC_all, 3, 0, 1, 2)
+        control_layout.addWidget(self.pushButton_write_TDC_all, 4, 0, 1, 2)
 
         self.pushButton_write_ASD_all = action_button(
             "Program Selected ASDs",
             self.write_ASD_all,
         )
-        control_layout.addWidget(self.pushButton_write_ASD_all, 4, 0, 1, 2)
+        control_layout.addWidget(self.pushButton_write_ASD_all, 5, 0, 1, 2)
 
         self.pushButton_TDC_input_disable = action_button(
             "Disable TDC Inputs",
             lambda: self.TDC_input_config(False),
         )
-        control_layout.addWidget(self.pushButton_TDC_input_disable, 5, 0, 1, 2)
+        control_layout.addWidget(self.pushButton_TDC_input_disable, 6, 0, 1, 2)
 
         self.pushButton_global_reset = action_button(
             "Global Reset",
             self.fpga_global_reset,
         )
-        control_layout.addWidget(self.pushButton_global_reset, 6, 0, 1, 2)
+        control_layout.addWidget(self.pushButton_global_reset, 7, 0, 1, 2)
 
         self.pushButton_dline_status = action_button(
             "Update D-line Status",
             self.get_dline_status,
         )
-        control_layout.addWidget(self.pushButton_dline_status, 7, 0, 1, 2)
+        control_layout.addWidget(self.pushButton_dline_status, 8, 0, 1, 2)
 
         self.pushButton_TDC_input_enable = action_button(
             "Enable TDC Inputs",
-            lambda: self.TDC_input_config(True),
+            lambda: self.TDC_input_config(True, self._selected_yaml_path()),
         )
-        control_layout.addWidget(self.pushButton_TDC_input_enable, 8, 0, 1, 2)
+        control_layout.addWidget(self.pushButton_TDC_input_enable, 9, 0, 1, 2)
 
         self.pushButton_TDC_setup = action_button(
             "Open TDC/ASD Setup…",
             self.TDC_setup_dialog,
         )
-        control_layout.addWidget(self.pushButton_TDC_setup, 9, 0, 1, 2)
+        control_layout.addWidget(self.pushButton_TDC_setup, 10, 0, 1, 2)
 
         self.pushButton_ASD_disable_all = action_button(
             "Disable All ASD Channels",
             lambda: self.ASD_channel_mode_config(False),
         )
-        control_layout.addWidget(self.pushButton_ASD_disable_all, 10, 0, 1, 2)
 
         self.pushButton_ASD_enable_all = action_button(
             "Enable All ASD Channels",
             lambda: self.ASD_channel_mode_config(True),
         )
-        control_layout.addWidget(self.pushButton_ASD_enable_all, 11, 0, 1, 2)
 
-        control_layout.addWidget(QtWidgets.QLabel("ASD main threshold"), 12, 0)
         self.spinBox_ASD_main_thr = QtWidgets.QSpinBox()
         self.spinBox_ASD_main_thr.setRange(0, 255)
         self.spinBox_ASD_main_thr.setValue(114)
         self.spinBox_ASD_main_thr.setKeyboardTracking(False)
-        control_layout.addWidget(self.spinBox_ASD_main_thr, 12, 1)
         self._set_all_asd_main_thr(self.spinBox_ASD_main_thr.value())
         self.spinBox_ASD_main_thr.valueChanged.connect(self._set_all_asd_main_thr)
 
         self.pushButton_jtag_debug = action_button("JTAG Debug Test…", self.jtag_debug_dialog)
-        control_layout.addWidget(self.pushButton_jtag_debug, 13, 0, 1, 2)
+        control_layout.addWidget(self.pushButton_jtag_debug, 11, 0, 1, 2)
 
         controls_layout.addWidget(control_group)
         controls_layout.addStretch(1)
@@ -248,34 +308,220 @@ class tab_mezz(object):
 
         sectionLayout.addWidget(buttonWindow)
 
+    @staticmethod
+    def _settings_directory():
+        return os.path.join(os.path.dirname(os.path.abspath(__file__)), "Mezz_setup")
+
+    def _is_csm_fully_checked(self, which_csm):
+        if not 0 <= int(which_csm) < self.CSM_per_MiniDAQ:
+            return False
+        return all(bit == '1' for bit in self.CSM_list[which_csm].TDC_enable[0])
+
+    def _on_checkbox_state_changed(self, which_csm, index, state):
+        self.update_TDC_enable(which_csm, index, state)
+        self.checkbox_state_listeners.notify(
+            which_csm, index, state == QtCore.Qt.Checked
+        )
+
+    def set_checkbox_state(self, which_csm, index, checked, notify=True):
+        try:
+            checkbox = self.csm_checkbox_list[which_csm][index]
+        except (IndexError, TypeError):
+            return
+        set_checkbox_checked(checkbox, checked)
+        state = QtCore.Qt.Checked if checked else QtCore.Qt.Unchecked
+        self.update_TDC_enable(which_csm, index, state)
+        listeners = getattr(self, "checkbox_state_listeners", None)
+        if notify and listeners is not None:
+            listeners.notify(which_csm, index, bool(checked))
+
+    def set_checkbox_style(self, which_csm, index, stylesheet, notify=True):
+        try:
+            checkbox = self.csm_checkbox_list[which_csm][index]
+        except (IndexError, TypeError):
+            return
+        set_widget_stylesheet(checkbox, stylesheet)
+        listeners = getattr(self, "checkbox_style_listeners", None)
+        if notify and listeners is not None:
+            listeners.notify(which_csm, index, stylesheet)
+
+    def set_indicator_state_by_index(
+        self, csm_idx, mezz_idx, status_idx, status_key, state, notify=True
+    ):
+        try:
+            indicator = self.csm_indicator_list[csm_idx][mezz_idx][status_idx]
+        except (IndexError, TypeError):
+            return
+        set_indicator_state(indicator, status_key, state)
+        listeners = getattr(self, "mezz_indicator_listeners", None)
+        if notify and listeners is not None:
+            listeners.notify(
+                csm_idx, mezz_idx, status_idx, status_key, state
+            )
+
+    def set_spec_file_path(self, path, notify=True):
+        path = str(path or "")
+        self.spec_file = path
+        set_line_edit_text(self.spec_file_box, path)
+        if notify:
+            self.spec_file_listeners.notify(path)
+
+    def set_use_spec_checked(self, checked, notify=True):
+        set_checkbox_checked(self.use_spec, checked)
+        self._update_yaml_controls(bool(checked))
+        if notify:
+            self.use_spec_listeners.notify(bool(checked))
+
+    def _on_use_spec_toggled(self, checked):
+        self._update_yaml_controls(checked)
+        self.use_spec_listeners.notify(bool(checked))
+
+    def _on_spec_file_text_changed(self, path):
+        self.spec_file = str(path).strip()
+        self.spec_file_listeners.notify(self.spec_file)
+
+    def _update_yaml_controls(self, enabled):
+        enabled = bool(enabled)
+        if hasattr(self, "spec_file_box"):
+            self.spec_file_box.setEnabled(enabled)
+        if hasattr(self, "yml_browse"):
+            self.yml_browse.setEnabled(enabled)
+        if hasattr(self, "pushButton_apply_yaml"):
+            self.pushButton_apply_yaml.setEnabled(enabled)
+
+    def _selected_yaml_path(self):
+        if not hasattr(self, "use_spec") or not self.use_spec.isChecked():
+            return None
+        path = self.spec_file_box.text().strip()
+        return os.path.abspath(os.path.expanduser(path)) if path else None
+
+    def open_yml_dialog(self):
+        current = self.spec_file_box.text().strip()
+        start_path = current if current else self._settings_directory()
+        file_path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            None,
+            "Select TDC/ASD Configuration",
+            start_path,
+            "YAML Files (*.yml *.yaml);;All Files (*)",
+        )
+        if file_path:
+            self.spec_file_box.setText(file_path)
+        return file_path
+
+    def apply_selected_settings(self):
+        return self.apply_settings_from_file(self._selected_yaml_path())
+
+    def apply_settings_from_file(self, file_path, *, force=False):
+        if (
+            not force
+            and (not hasattr(self, "use_spec") or not self.use_spec.isChecked())
+        ):
+            print("Use another TDC/ASD config is not checked; no YAML was applied.")
+            return False
+        try:
+            count = apply_mezz_yaml(self.CSM_list, load_mezz_yaml(file_path))
+        except Exception as error:
+            print(f"Failed to apply TDC/ASD YAML: {error}")
+            return False
+
+        # Reflect a representative YAML threshold without overwriting per-mezz
+        # threshold values that may intentionally differ in the file.
+        try:
+            threshold = int(self.CSM_list[0].TDC_list[0].ASD_list[0].main_thr[0], 2)
+            blocker = QtCore.QSignalBlocker(self.spinBox_ASD_main_thr)
+            self.spinBox_ASD_main_thr.setValue(threshold)
+            del blocker
+            self.asd_main_thr_listeners.notify(threshold)
+        except Exception:
+            pass
+        self._notify_geometry_sync("TDC/ASD YAML configuration applied")
+        print(f"Applied {count} TDC/ASD settings from {file_path}")
+        return True
 
 
-    def TDC_input_config(self,enable):
+
+    def TDC_input_config(self, enable, filepath=None):
+        specific_mezz_config = {}
+        if enable and filepath:
+            try:
+                specific_mezz_config = load_mezz_yaml(filepath)
+            except Exception as error:
+                if not self._tdc_input_restore_masks:
+                    print(f"Failed to load TDC channel masks from YAML: {error}")
+                    return False
+                print(
+                    "Failed to reload TDC channel masks from YAML; "
+                    f"using the in-memory masks saved before disable: {error}"
+                )
+
+        restore_masks = {}
+        if enable:
+            for j in range(self.CSM_per_MiniDAQ):
+                for i in range(self.mezz_per_CSM):
+                    mezz_key = f"mezz_{j * self.mezz_per_CSM + i}"
+                    mezz_yaml = specific_mezz_config.get(mezz_key, {})
+                    if not isinstance(mezz_yaml, dict):
+                        print(f"Invalid YAML section for {mezz_key}.")
+                        return False
+                    tdc_yaml = mezz_yaml.get("TDC", {})
+                    if not isinstance(tdc_yaml, dict):
+                        print(f"Invalid YAML TDC section for {mezz_key}.")
+                        return False
+                    cached = self._tdc_input_restore_masks.get(
+                        (j, i), (24 * "1", 24 * "1")
+                    )
+                    rising = tdc_yaml.get("channel_enable_r", cached[0])
+                    falling = tdc_yaml.get("channel_enable_f", cached[1])
+                    if any(
+                        not isinstance(bits, str)
+                        or len(bits) != 24
+                        or set(bits) - {"0", "1"}
+                        for bits in (rising, falling)
+                    ):
+                        print(f"Invalid channel enable mask in YAML for {mezz_key}.")
+                        return False
+                    restore_masks[(j, i)] = (rising, falling)
+
         for j in range(self.CSM_per_MiniDAQ):
             for i in range(self.mezz_per_CSM):
+                tdc_inst = self.CSM_list[j].TDC_list[i]
                 if enable:
-                    self.CSM_list[j].TDC_list[i].channel_enable_r[0]=24*'1'
-                    self.CSM_list[j].TDC_list[i].channel_enable_f[0]=24*'1'
-                    self.CSM_list[j].TDC_list[i].enable_leading[0] = '0'
-                    self.CSM_list[j].TDC_list[i].enable_pair[0] = '1'
+                    rising, falling = restore_masks[(j, i)]
+                    tdc_inst.channel_enable_r[0] = rising
+                    tdc_inst.channel_enable_f[0] = falling
+                    tdc_inst.enable_leading[0] = '0'
+                    tdc_inst.enable_pair[0] = '1'
                 else:
-                    self.CSM_list[j].TDC_list[i].channel_enable_r[0]=24*'0'
-                    self.CSM_list[j].TDC_list[i].channel_enable_f[0]=24*'0'
-                    self.CSM_list[j].TDC_list[i].enable_leading[0] = '1'
-                    self.CSM_list[j].TDC_list[i].enable_pair[0] = '0'
+                    self._tdc_input_restore_masks.setdefault(
+                        (j, i),
+                        (
+                            tdc_inst.channel_enable_r[0],
+                            tdc_inst.channel_enable_f[0],
+                        ),
+                    )
+                    tdc_inst.channel_enable_r[0]=24*'0'
+                    tdc_inst.channel_enable_f[0]=24*'0'
+                    tdc_inst.enable_leading[0] = '1'
+                    tdc_inst.enable_pair[0] = '0'
                 if self.CSM_list[j].TDC_enable[0][i]=='1':
                     self.Mezz_enable(i,which_csm=j)
-                    self.config_single(SCA_share.TDC_SETUP0,  self.CSM_list[j].TDC_list[i],which_csm=j)
-                    crc_valid = self.read_status0(self.CSM_list[j].TDC_list[i],which_csm=j)
+                    self.config_single(SCA_share.TDC_SETUP0, tdc_inst, which_csm=j)
+                    phase = "enable" if enable else "disable"
+                    print(
+                        f"Verifying TDC input {phase} for CSM{j}, Mezz{i}."
+                    )
+                    crc_valid = self.read_status0(tdc_inst,which_csm=j)
                     if crc_valid:
-                        self.csm_indicator_list[j][i][0].setStyleSheet("background-color: green; border: 1px solid black;")
+                        self.set_indicator_state_by_index(j, i, 0, "TDC_status", "ok")
                     else:
-                        self.csm_indicator_list[j][i][0].setStyleSheet("background-color: red; border: 1px solid black;")
+                        self.set_indicator_state_by_index(j, i, 0, "TDC_status", "error")
         if enable:
             print("All TDC input enabled.")
+            self._tdc_input_restore_masks = {}
         else:
             print("All TDC input disabled.")
         self._notify_geometry_sync("TDC input configuration changed")
+        return True
 
 
     def ASD_channel_mode_config(self, active):
@@ -299,15 +545,25 @@ class tab_mezz(object):
                         getattr(asd, f"channel_{ch}_mode")[0] = mode
 
     def _set_all_asd_main_thr(self, value):
-        value_bits = format(max(0, min(255, int(value))), '08b')
+        value = max(0, min(255, int(value)))
+        value_bits = format(value, '08b')
         for j in range(self.CSM_per_MiniDAQ):
             for i in range(self.mezz_per_CSM):
                 tdc_inst = self.CSM_list[j].TDC_list[i]
                 for asd in tdc_inst.ASD_list:
                     asd.main_thr[0] = value_bits
+        self.asd_main_thr_listeners.notify(value)
 
     def asd_main_thr_value(self):
         return int(self.spinBox_ASD_main_thr.value())
+
+    def set_asd_main_thr(self, value):
+        value = max(0, min(255, int(value)))
+        self._set_all_asd_main_thr(value)
+        if hasattr(self, "spinBox_ASD_main_thr"):
+            blocker = QtCore.QSignalBlocker(self.spinBox_ASD_main_thr)
+            self.spinBox_ASD_main_thr.setValue(value)
+            del blocker
 
 
 
@@ -320,6 +576,10 @@ class tab_mezz(object):
         finally:
             self._suspend_geometry_sync = False
         self._sync_select_all_checkbox(which_csm)
+        for index, checkbox in enumerate(self.csm_checkbox_list[which_csm]):
+            self.checkbox_state_listeners.notify(
+                which_csm, index, checkbox.isChecked()
+            )
         self._notify_geometry_sync("mezz selection changed")
 
     def update_TDC_enable(self, which_csm, index, state):
@@ -344,6 +604,7 @@ class tab_mezz(object):
         blocker = QtCore.QSignalBlocker(select_all)
         select_all.setChecked(all_selected)
         del blocker
+        self.check_all_state_listeners.notify(which_csm, all_selected)
 
     def selected_mezz_indices(self):
         selected = []
@@ -473,10 +734,10 @@ class tab_mezz(object):
                 if ok:
                     self._collect_asd_setting_values(tdc_inst, readback_settings)
                     print(f"[NoiseScan] ASD readback OK for CSM{which_csm}, Mezz{mezz}")
-                    self.csm_indicator_list[which_csm][mezz][1].setStyleSheet("background-color: green; border: 1px solid black;")
+                    self.set_indicator_state_by_index(which_csm, mezz, 1, "ASD_status", "ok")
                 else:
                     print(f"[NoiseScan] SCA/ASD configuration failed for CSM{which_csm}, Mezz{mezz}")
-                    self.csm_indicator_list[which_csm][mezz][1].setStyleSheet("background-color: red; border: 1px solid black;")
+                    self.set_indicator_state_by_index(which_csm, mezz, 1, "ASD_status", "error")
                     return False
 
         return {
@@ -501,6 +762,7 @@ class tab_mezz(object):
                     f"[NoiseScan] Configuring CSM{which_csm}, Mezz{mezz} ASDs "
                     f"(attempt {attempt}/{max_attempts})"
                 )
+                self._connect_mezz_scas(which_csm)
                 SCA_clk_div(
                     eth=self.eth,
                     transID=self.get_transID(),
@@ -542,7 +804,36 @@ class tab_mezz(object):
         dr_value = self._asd_dr_value(tdc_inst)
         self.config_single(SCA_share.ASD_WRITE, tdc_inst, which_csm=which_csm)
         valid_tdi = self.config_single(SCA_share.ASD_READ, tdc_inst, which_csm=which_csm)
-        return bool(valid_tdi) and dr_value == valid_tdi[::-1]
+        if not valid_tdi:
+            print(
+                f"ASD readback is empty for CSM{which_csm}, Mezz{mezz}."
+            )
+            return False
+
+        readback = valid_tdi[::-1]
+        if dr_value == readback:
+            print(
+                f"ASD readback matches write value for "
+                f"CSM{which_csm}, Mezz{mezz}."
+            )
+            return True
+
+        mismatch = next(
+            (
+                index
+                for index, (written, received) in enumerate(
+                    zip(dr_value, readback)
+                )
+                if written != received
+            ),
+            min(len(dr_value), len(readback)),
+        )
+        print(
+            f"ASD readback mismatch for CSM{which_csm}, Mezz{mezz}: "
+            f"write_length={len(dr_value)}, read_length={len(readback)}, "
+            f"first_mismatch_bit={mismatch}."
+        )
+        return False
 
     def _asd_dr_value(self, tdc_inst):
         dr_value = ''
@@ -565,8 +856,110 @@ class tab_mezz(object):
             return unique_values[0]
         return "mixed"
 
+    def debug_dump_effective_mezz_config(self):
+        """Print the effective TDC/ASD channel configuration being loaded."""
+        selected = self.selected_mezz_indices()
+        if not selected:
+            print("[ConfigDump] No enabled mezz selected.")
+            return True
+
+        print(
+            f"[ConfigDump] Dumping effective config for {len(selected)} "
+            "enabled mezz."
+        )
+        for which_csm, mezz in selected:
+            try:
+                tdc_inst = self.CSM_list[which_csm].TDC_list[mezz]
+                enable_r = str(tdc_inst.channel_enable_r[0])
+                enable_f = str(tdc_inst.channel_enable_f[0])
+            except Exception as error:
+                print(
+                    f"[ConfigDump] CSM{which_csm} Mezz{mezz}: "
+                    f"failed to read TDC fields: {error}"
+                )
+                continue
+
+            tdc_r_count = sum(bit == "1" for bit in enable_r)
+            tdc_f_count = sum(bit == "1" for bit in enable_f)
+            asd_only = [
+                channel
+                for channel in range(24)
+                if self._asd_channel_enabled(tdc_inst, channel)
+            ]
+            active = [
+                channel
+                for channel in range(24)
+                if self._tdc_channel_enabled(tdc_inst, channel)
+                and channel in asd_only
+            ]
+
+            asd_enabled = []
+            for asd_idx in range(3):
+                try:
+                    asd_inst = tdc_inst.ASD_list[asd_idx]
+                    enabled_count = sum(
+                        str(getattr(asd_inst, f"channel_{channel}_mode")[0])
+                        == "10"
+                        for channel in range(8)
+                    )
+                except Exception:
+                    enabled_count = -1
+                asd_enabled.append(enabled_count)
+
+            print(
+                f"[ConfigDump] CSM{which_csm} Mezz{mezz} "
+                f"TDC(r/f)={tdc_r_count}/{tdc_f_count} ASD={asd_enabled} "
+                f"Combined={len(active)} ch_en_r={enable_r} ch_en_f={enable_f}"
+            )
+            if not active:
+                print(
+                    f"[ConfigDump][WARN] CSM{which_csm} Mezz{mezz}: "
+                    "combined active channels are zero."
+                )
+
+        return True
+
     def set_geometry_sync_callback(self, callback):
         self._geometry_sync_callback = callback
+
+    def set_geometry_load_callback(self, callback):
+        self._geometry_load_callback = callback
+
+    def set_scan_selection_method(self, method):
+        if method not in ("auto", "chamber-depend", "manual"):
+            raise ValueError(f"Unknown mezzanine selection method: {method}")
+        self._scan_selection_method = method
+
+    def load_geometry_for_setup(self):
+        callback = self._geometry_load_callback
+        if callback is None:
+            print("No Express chamber geometry loader is bound; skipping geometry load.")
+            return True
+        return callback() is not False
+
+    def set_csm_reload_callback(self, callback):
+        self._csm_reload_callback = callback
+
+    def _reload_selected_csms(self):
+        selected_csms = tuple(self.selected_csm_indices())
+        if not selected_csms:
+            print("No selected CSM contains an enabled mezzanine; cannot reload CSM.")
+            return False
+        callback = getattr(self, "_csm_reload_callback", None)
+        if not callable(callback):
+            print("CSM reload is unavailable because no Express callback is bound.")
+            return False
+        print(
+            "Reloading "
+            + ", ".join(f"CSM{which_csm}" for which_csm in selected_csms)
+            + " after repeated D-line failure."
+        )
+        try:
+            result = callback(selected_csms)
+        except Exception as error:
+            print(f"CSM reload failed: {error}")
+            return False
+        return result is not False
 
     def _notify_geometry_sync(self, reason=""):
         if self._suspend_geometry_sync:
@@ -678,6 +1071,10 @@ class tab_mezz(object):
         ).zfill(SCA_share.FPGA_IR_LEN)
 
         try:
+            SCA_connect_checked(
+                self.eth, self.get_transID, sca_enable=0b0001,
+                which_csm=which_csm, sca_address=0,
+            )
             SCA_clk_div(
                 eth=self.eth,
                 transID=self.get_transID(),
@@ -732,47 +1129,254 @@ class tab_mezz(object):
         print(f"CSM{which_csm} FPGA status before mezz scan: DONE={done}")
         return bool(done)
 
-    def mezz_scan(self):
-        self._suspend_geometry_sync = True
+    def _set_mezz_scan_result(self, which_csm, mezz, success):
+        self.set_checkbox_style(
+            which_csm, mezz,
+            "background-color: cyan;" if success else "background-color: lightgray;",
+        )
+        self.csm_checkbox_list[which_csm][mezz].setChecked(bool(success))
+
+    def _scan_mezz_id(self, which_csm, mezz):
         try:
-            ready_csms = []
-            for j in range(self.CSM_per_MiniDAQ):
-                if self._fpga_done_before_mezz_scan(j):
-                    ready_csms.append(j)
-                else:
-                    print(f"Skipping CSM{j} mezz scan because FPGA DONE was not confirmed.")
-                    for checkbox in self.csm_checkbox_list[j]:
-                        checkbox.setStyleSheet("background-color: lightgray;")
-                        checkbox.setChecked(False)
+            self.Mezz_enable(mezz, which_csm=which_csm)
+            valid_tdi = self.config_single(
+                SCA_share.TDC_IDCODE, self.CSM_list[which_csm].TDC_list[mezz],
+                which_csm=which_csm,
+            )
+            if not isinstance(valid_tdi, str) or len(valid_tdi) != 32:
+                raise ValueError(f"invalid TDC ID readback: {valid_tdi!r}")
+            readback = int(valid_tdi[::-1], 2)
+            success = readback == 0xfadec001
+            if not success:
+                print(
+                    f"Mezz scan ID mismatch for CSM{which_csm}, Mezz{mezz} "
+                    f"(global {which_csm * self.mezz_per_CSM + mezz}): "
+                    f"0x{readback:08x}, expected 0xfadec001"
+                )
+        except Exception as error:
+            print(
+                f"Mezz scan failed for CSM{which_csm}, Mezz{mezz} "
+                f"(global {which_csm * self.mezz_per_CSM + mezz}): {error}"
+            )
+            success = False
+        self._set_mezz_scan_result(which_csm, mezz, success)
+        return success
 
-            for j in ready_csms:
-                SCA_clk_div(eth=self.eth,transID=self.get_transID(),sca_enable=0b0010,which_csm=j,data=self.jtag_rate_spinbox.value())
-                self.SCA_GPIO_init(which_csm=j)
+    def _prepare_mezz_scan(self, which_csm):
+        if not self._fpga_done_before_mezz_scan(which_csm):
+            return False
+        self._connect_mezz_scas(which_csm)
+        SCA_clk_div(
+            eth=self.eth, transID=self.get_transID(), sca_enable=0b0010,
+            which_csm=which_csm, data=self.jtag_rate_spinbox.value(),
+        )
+        return self.SCA_GPIO_init(which_csm=which_csm) is not False
 
-            for j in ready_csms:
-                for i in range(self.mezz_per_CSM):
-                    if self.CSM_list[j].TDC_enable[0][i]=='1':
-                        self.Mezz_enable(i,which_csm=j)
-                        try:
-                            valid_tdi = self.config_single(SCA_share.TDC_IDCODE,self.CSM_list[j].TDC_list[i],which_csm=j)
-                            if format(int(valid_tdi[::-1],2),'08x')=='fadec001':
-                                self.csm_checkbox_list[j][i].setStyleSheet("background-color: cyan;")
-                            else:
-                                self.csm_checkbox_list[j][i].setStyleSheet("background-color: lightgray;")
-                                self.csm_checkbox_list[j][i].setChecked(False)
+    def mezz_scan(self):
+        self._mezz_scan_active = True
+        try:
+            expected = self._expected_mezz_by_csm()
+            retry_only = None
+            while True:
+                self._mezz_scan_impl(expected, retry_only=retry_only)
+                failed = self._expected_mezz_without_blue_label(expected)
+                if not failed:
+                    # Auto probes candidate slots; empty slots are normal.
+                    # Only the explicit expected set requires recovery above.
+                    if not self.selected_mezz_indices():
+                        print("No mezzanines detected. Select candidate slots using Auto or Manual before setup.")
+                        return False
+                    return True
+                choice = self._prompt_rescan_failed_mezz(failed, timeout_sec=10)
+                if choice == "stop":
+                    print("Expected mezzanines remain undetected; stopping setup.")
+                    return False
+                if choice == "continue":
+                    print("Expected mezzanines remain undetected; continuing setup.")
+                    return True
+                retry_only = failed
+        finally:
+            self._mezz_scan_active = False
 
-                        except Exception as e:
-                            print("Mezz scan failed for CSM%d" %(j))
-                            print(e)
-                            self.csm_checkbox_list[j][i].setStyleSheet("background-color: lightgray;")
-                            self.csm_checkbox_list[j][i].setChecked(False)
-                        else:
-                            pass
+    def _expected_mezz_by_csm(self):
+        """Snapshot the intended scan set for retries after failed boxes turn gray."""
+        if getattr(self, "_scan_selection_method", "chamber-depend") == "auto":
+            return {csm: set() for csm in range(self.CSM_per_MiniDAQ)}
+        if getattr(self, "_scan_selection_method", "chamber-depend") != "chamber-depend":
+            return {
+                csm: {
+                    mezz for mezz, bit in enumerate(self.CSM_list[csm].TDC_enable[0])
+                    if bit == "1"
+                }
+                for csm in range(self.CSM_per_MiniDAQ)
+            }
+        settings = QtCore.QSettings(CAPTURE_SETTINGS_FILE, QtCore.QSettings.IniFormat)
+        hv_on = str(settings.value("run/hv_status", "OFF", type=str) or "").strip().upper() == "ON"
+        run_no = "00523966" if hv_on else "00523968"
+        expected = {csm: set() for csm in range(self.CSM_per_MiniDAQ)}
+        for csm in expected:
+            chamber = str(settings.value(f"run/test_chamber_{csm + 1}", "", type=str) or "").strip().lower()
+            if not chamber:
+                continue
+            if "bee1" in chamber and "bee1_" not in chamber:
+                chamber = chamber.replace("bee1", "bee1_", 1)
+            reference_path = os.path.join(
+                REFERENCE_ROOT, run_no, f"run{run_no}_{chamber}.sum"
+            )
+            maximum = None
+            if os.path.isfile(reference_path):
+                try:
+                    maximum = sum_file_handler(reference_path).maximum_mezz()
+                except Exception as error:
+                    print(f"[WARN] Could not read mezzanine maximum for CSM{csm}: {error}")
+            if maximum is None:
+                maximum = settings.value(f"run/chamber_{csm + 1}_mezz_num", None)
+            try:
+                maximum = int(maximum)
+            except (TypeError, ValueError):
+                print(f"[WARN] No mezzanine maximum available for CSM{csm} ({chamber}).")
+                continue
+            if not 0 <= maximum < self.mezz_per_CSM:
+                print(f"[WARN] Invalid mezzanine maximum {maximum} for CSM{csm} ({chamber}).")
+                continue
+            expected[csm] = set(range(maximum + 1))
+        return expected
+
+    def _expected_mezz_without_blue_label(self, expected):
+        return [
+            csm * self.mezz_per_CSM + mezz
+            for csm, indices in expected.items()
+            for mezz in sorted(indices)
+            if "background-color: cyan;" not in self.csm_checkbox_list[csm][mezz].styleSheet().lower()
+        ]
+
+    def _mezz_scan_impl(self, expected, *, retry_only=None):
+        if retry_only is None:
+            pending = {
+                csm: {
+                    mezz for mezz in range(self.mezz_per_CSM)
+                    if self.CSM_list[csm].TDC_enable[0][mezz] == '1'
+                } | set(expected.get(csm, ()))
+                for csm in range(self.CSM_per_MiniDAQ)
+            }
+        else:
+            pending = {csm: set() for csm in range(self.CSM_per_MiniDAQ)}
+            for number in retry_only:
+                csm, mezz = divmod(number, self.mezz_per_CSM)
+                if csm in pending:
+                    pending[csm].add(mezz)
+        self._suspend_geometry_sync = True
+        preparation_errors = {}
+        try:
+            for attempt in range(1, 4):
+                if not any(pending.values()):
+                    break
+                for which_csm, unresolved in pending.items():
+                    if not unresolved:
+                        continue
+                    try:
+                        ready = self._prepare_mezz_scan(which_csm)
+                    except Exception as error:
+                        print(f"CSM{which_csm} mezz scan preparation failed: {error}")
+                        preparation_errors[which_csm] = error
+                        ready = False
+                    if not ready:
+                        print(
+                            f"CSM{which_csm} mezz scan preparation failed "
+                            f"(attempt {attempt}/3); unresolved: {sorted(unresolved)}"
+                        )
+                        continue
+                    preparation_errors.pop(which_csm, None)
+                    for mezz in sorted(unresolved):
+                        if self._scan_mezz_id(which_csm, mezz):
+                            unresolved.remove(mezz)
+                if attempt < 3:
+                    for which_csm, unresolved in pending.items():
+                        if unresolved:
+                            print(
+                                f"CSM{which_csm} mezz scan retry {attempt + 1}/3; "
+                                f"still unresolved: {sorted(unresolved)}"
+                            )
+            for which_csm, error in preparation_errors.items():
+                if pending[which_csm]:
+                    raise error
+            self._last_mezz_scan_failed_checked = sorted(
+                which_csm * self.mezz_per_CSM + mezz
+                for which_csm, unresolved in pending.items()
+                for mezz in unresolved
+            )
+            for which_csm, unresolved in pending.items():
+                for mezz in unresolved:
+                    self._set_mezz_scan_result(which_csm, mezz, False)
         finally:
             self._suspend_geometry_sync = False
         self._notify_geometry_sync("mezz scan completed")
+        return True
 
-                        
+    def mezz_scan_single(self, mezz_no):
+        self._mezz_scan_active = True
+        try:
+            return self._mezz_scan_single_impl(mezz_no)
+        finally:
+            self._mezz_scan_active = False
+
+    def _mezz_scan_single_impl(self, mezz_no):
+        csm, mezz = divmod(mezz_no, self.mezz_per_CSM)
+        self._suspend_geometry_sync = True
+        try:
+            try:
+                if self._prepare_mezz_scan(csm):
+                    return self._scan_mezz_id(csm, mezz)
+            except Exception as error:
+                print(f"Mezz recovery failed for CSM{csm}, Mezz{mezz}: {error}")
+            self._set_mezz_scan_result(csm, mezz, False)
+            return False
+        finally:
+            self._suspend_geometry_sync = False
+            self._notify_geometry_sync("mezz recovery completed")
+
+    def _prompt_rescan_failed_mezz(self, failed_mezz, timeout_sec=10):
+        remaining = max(1, int(timeout_sec))
+        names = ", ".join(
+            f"CSM{number // self.mezz_per_CSM} Mezz{number % self.mezz_per_CSM}"
+            for number in failed_mezz
+        )
+        box = QtWidgets.QMessageBox()
+        box.setWindowTitle("Mezz Scan Failed")
+        box.setIcon(QtWidgets.QMessageBox.Warning)
+        box.setStandardButtons(QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No)
+        stop_button = box.addButton("Stop", QtWidgets.QMessageBox.RejectRole)
+        box.setDefaultButton(QtWidgets.QMessageBox.No)
+        box.setEscapeButton(QtWidgets.QMessageBox.No)
+
+        def update_text():
+            box.setText(
+                f"Expected mezzanines still grey after 3 scan attempts: {names}.\n"
+                "Yes: rescan these mezzanines for up to 3 more attempts.\n"
+                "No: continue setup with the mezzanines already detected.\n"
+                "Stop: stop the mezz scan and setup.\n"
+                f"No response will continue setup in {remaining} seconds."
+            )
+
+        timer = QtCore.QTimer(box)
+        timer.setInterval(1000)
+
+        def tick():
+            nonlocal remaining
+            remaining -= 1
+            if remaining <= 0:
+                box.done(QtWidgets.QMessageBox.No)
+            else:
+                update_text()
+
+        timer.timeout.connect(tick)
+        update_text()
+        timer.start()
+        result = box.exec_()
+        timer.stop()
+        if box.clickedButton() is stop_button:
+            return "stop"
+        return "rescan" if result == QtWidgets.QMessageBox.Yes else "continue"
 
     def _write_tdc_once(self, tdc_inst, which_csm):
         self.config_single(SCA_share.TDC_SETUP0,  tdc_inst, which_csm=which_csm)
@@ -782,10 +1386,66 @@ class tab_mezz(object):
         self.config_single(SCA_share.TDC_CONTROL1, tdc_inst, which_csm=which_csm)
         return self.read_status0(tdc_inst, which_csm=which_csm)
 
+    def write_specific_TDC(self, mezz_no):
+        """Retry TDC programming for one selected mezzanine."""
+        which_csm, mezz = divmod(int(mezz_no), self.mezz_per_CSM)
+        if (
+            not 0 <= which_csm < self.CSM_per_MiniDAQ
+            or not 0 <= mezz < self.mezz_per_CSM
+            or self.CSM_list[which_csm].TDC_enable[0][mezz] != "1"
+        ):
+            return False
+
+        max_attempts = 3
+        try:
+            self._connect_mezz_scas(which_csm)
+            SCA_clk_div(
+                eth=self.eth,
+                transID=self.get_transID(),
+                sca_enable=0b0010,
+                which_csm=which_csm,
+                data=self.jtag_rate_spinbox.value(),
+            )
+            self.SCA_GPIO_init(which_csm=which_csm)
+        except Exception as error:
+            print(f"TDC recovery setup failed for CSM{which_csm}: {error}")
+            self.set_indicator_state_by_index(
+                which_csm, mezz, 0, "TDC_status", "error"
+            )
+            return False
+
+        tdc_inst = self.CSM_list[which_csm].TDC_list[mezz]
+        for attempt in range(1, max_attempts + 1):
+            try:
+                print(
+                    f"TDC recovery attempt {attempt}/{max_attempts} for "
+                    f"CSM{which_csm}, Mezz{mezz}"
+                )
+                self.Mezz_enable(mezz, which_csm=which_csm)
+                valid = self._write_tdc_once(tdc_inst, which_csm)
+            except Exception as error:
+                print(
+                    f"TDC recovery attempt {attempt}/{max_attempts} failed for "
+                    f"CSM{which_csm}, Mezz{mezz}: {error}"
+                )
+                valid = False
+            if valid:
+                self.set_indicator_state_by_index(
+                    which_csm, mezz, 0, "TDC_status", "ok"
+                )
+                return True
+
+        self.set_indicator_state_by_index(
+            which_csm, mezz, 0, "TDC_status", "error"
+        )
+        print(f"[FATAL] TDC recovery failed for CSM{which_csm}, Mezz{mezz}.")
+        return False
+
     def write_TDC_all(self):
         max_attempts = 3
 
         for j in self.selected_csm_indices():
+            self._connect_mezz_scas(j)
             SCA_clk_div(eth=self.eth,transID=self.get_transID(),sca_enable=0b0010,which_csm=j,data=self.jtag_rate_spinbox.value())
             self.SCA_GPIO_init(which_csm=j)
             for i in range(self.mezz_per_CSM):
@@ -811,18 +1471,20 @@ class tab_mezz(object):
                             print("TDC config/readback failed for CSM%d, TDC%d; retry %d/%d"%(j,i,attempt + 1,max_attempts))
 
                     if crc_valid:
-                        self.csm_indicator_list[j][i][0].setStyleSheet("background-color: green; border: 1px solid black;")
+                        self.set_indicator_state_by_index(j, i, 0, "TDC_status", "ok")
                     else:
                         print("Error! TDC config/readback failed for CSM%d, TDC%d after %d attempts"%(j,i,max_attempts))
-                        self.csm_indicator_list[j][i][0].setStyleSheet("background-color: red; border: 1px solid black;")
+                        self.set_indicator_state_by_index(j, i, 0, "TDC_status", "error")
                         print("Stopping write_TDC_all due to failed readback.")
-                        return
+                        return False
                     print("JTAG config for CSM%d, TDC%d completed."%(j,i))
+        return True
 
 
     def write_ASD_all(self):
         max_attempts = 3
         for j in self.selected_csm_indices():
+            self._connect_mezz_scas(j)
             SCA_clk_div(eth=self.eth,transID=self.get_transID(),sca_enable=0b0010,which_csm=j,data=self.jtag_rate_spinbox.value())
             self.SCA_GPIO_init(which_csm=j)
             for i in range(self.mezz_per_CSM):
@@ -849,12 +1511,94 @@ class tab_mezz(object):
 
                     if asd_valid:
                         print("ASD readback value same as write value")
-                        self.csm_indicator_list[j][i][1].setStyleSheet("background-color: green; border: 1px solid black;")
+                        self.set_indicator_state_by_index(j, i, 1, "ASD_status", "ok")
                     else:
                         print("Error! ASD config/readback failed for CSM%d, Mezz%d after %d attempts"%(j,i,max_attempts))
-                        self.csm_indicator_list[j][i][1].setStyleSheet("background-color: red; border: 1px solid black;")
+                        self.set_indicator_state_by_index(j, i, 1, "ASD_status", "error")
                         print("Stopping write_ASD_all due to failed readback.")
-                        return
+                        return False
+        return True
+
+    def write_specific_ASD(self, mezz_no):
+        """Retry ASD programming for one selected mezzanine."""
+        which_csm, mezz = divmod(int(mezz_no), self.mezz_per_CSM)
+        if (
+            not 0 <= which_csm < self.CSM_per_MiniDAQ
+            or not 0 <= mezz < self.mezz_per_CSM
+            or self.CSM_list[which_csm].TDC_enable[0][mezz] != "1"
+        ):
+            return False
+
+        max_attempts = 3
+        try:
+            self._connect_mezz_scas(which_csm)
+            SCA_clk_div(
+                eth=self.eth,
+                transID=self.get_transID(),
+                sca_enable=0b0010,
+                which_csm=which_csm,
+                data=self.jtag_rate_spinbox.value(),
+            )
+            self.SCA_GPIO_init(which_csm=which_csm)
+        except Exception as error:
+            print(f"ASD recovery setup failed for CSM{which_csm}: {error}")
+            self.set_indicator_state_by_index(
+                which_csm, mezz, 1, "ASD_status", "error"
+            )
+            return False
+
+        tdc_inst = self.CSM_list[which_csm].TDC_list[mezz]
+        for attempt in range(1, max_attempts + 1):
+            try:
+                print(
+                    f"ASD recovery attempt {attempt}/{max_attempts} for "
+                    f"CSM{which_csm}, Mezz{mezz}"
+                )
+                self.Mezz_enable(mezz, which_csm=which_csm)
+                valid = self._write_asd_once(
+                    tdc_inst, which_csm, mezz
+                )
+            except Exception as error:
+                print(
+                    f"ASD recovery attempt {attempt}/{max_attempts} failed for "
+                    f"CSM{which_csm}, Mezz{mezz}: {error}"
+                )
+                valid = False
+            if valid:
+                self.set_indicator_state_by_index(
+                    which_csm, mezz, 1, "ASD_status", "ok"
+                )
+                return True
+
+        self.set_indicator_state_by_index(
+            which_csm, mezz, 1, "ASD_status", "error"
+        )
+        print(f"[FATAL] ASD recovery failed for CSM{which_csm}, Mezz{mezz}.")
+        return False
+
+    def check_all_TDC_status(self):
+        """Retry each selected mezzanine whose TDC indicator is red."""
+        print("Checking all selected TDC status indicators.")
+        all_ok = True
+        for which_csm, mezz in self._selected_indicator_errors(0, "TDC_status"):
+            mezz_no = which_csm * self.mezz_per_CSM + mezz
+            print(f"[ERROR] TDC {mezz_no} indicator is red; retrying write.")
+            if not self.write_specific_TDC(mezz_no):
+                all_ok = False
+            QtCore.QCoreApplication.processEvents()
+        return all_ok
+
+    def check_all_ASD_status(self):
+        """Retry each selected mezzanine whose ASD indicator is red."""
+        print("Checking all selected ASD status indicators.")
+        all_ok = True
+        for which_csm, mezz in self._selected_indicator_errors(1, "ASD_status"):
+            mezz_no = which_csm * self.mezz_per_CSM + mezz
+            print(f"[ERROR] ASD {mezz_no} indicator is red; retrying write.")
+            if not self.write_specific_ASD(mezz_no):
+                all_ok = False
+            QtCore.QCoreApplication.processEvents()
+        return all_ok
 
 
     def read_status0(self,TDC_inst=0,which_csm=0):
@@ -883,37 +1627,70 @@ class tab_mezz(object):
 
 
     def SCA_GPIO_init(self,which_csm=0, verbose=True):
-        SCA_config(self.eth,sca_enable=0b0100,which_csm=which_csm,sca_address=0x00,transID=self.get_transID(),channel=SCA_share.CR_CHANNEL,datalen=4,command=SCA_share.CTRL_W_CRB,data=SCA_share.ENGPIO_DATA)
-       
-        data = 0
-        for i in range(32):
-            if i in self.gpio_output_bit:
-                data += 1<<i
+        channel, error, _ = SCA_config(
+            self.eth, sca_enable=0b0100, which_csm=which_csm, sca_address=0x00,
+            transID=self.get_transID(), channel=SCA_share.CR_CHANNEL,
+            datalen=4, command=SCA_share.CTRL_W_CRB, data=SCA_share.ENGPIO_DATA,
+        )
+        if channel != SCA_share.CR_CHANNEL or error:
+            raise RuntimeError(
+                f"CSM{which_csm} GPIO enable failed: "
+                f"channel={channel}, error={error}"
+            )
 
-        SCA_config(self.eth,sca_enable=0b0100,which_csm=which_csm,sca_address=0x00,transID=self.get_transID(),channel=SCA_share.GPIO_CHANNEL,datalen=4,command=SCA_share.GPIO_W_DIRECTION,data=data)
-        try:
-            [SCA_channel,error,data]=SCA_config(self.eth,sca_enable=0b0100,which_csm=which_csm,sca_address=0x00,transID=self.get_transID(),channel=SCA_share.GPIO_CHANNEL,datalen=2,command=SCA_share.GPIO_R_DIRECTION,data=0xFFFFFFFF)
-        except Exception as e:
-            print("GPIO_R_DIRECTION failed for CSM%d" %(which_csm))
-            print(e)
-            raise
-        else:
-            if verbose:
-                print("CSM%d GPIO_R_DIRECTION = %08x" %(which_csm, data))
-                print("SCA GPIO init succeeds for CSM%d"%which_csm)
+        direction = sum(1 << bit for bit in self.gpio_output_bit)
+        channel, error, _ = SCA_config(
+            self.eth, sca_enable=0b0100, which_csm=which_csm, sca_address=0x00,
+            transID=self.get_transID(), channel=SCA_share.GPIO_CHANNEL,
+            datalen=4, command=SCA_share.GPIO_W_DIRECTION, data=direction,
+        )
+        if channel != SCA_share.GPIO_CHANNEL or error:
+            raise RuntimeError(
+                f"CSM{which_csm} GPIO direction write failed: "
+                f"channel={channel}, error={error}"
+            )
+        channel, error, readback = SCA_config(
+            self.eth, sca_enable=0b0100, which_csm=which_csm, sca_address=0x00,
+            transID=self.get_transID(), channel=SCA_share.GPIO_CHANNEL,
+            datalen=2, command=SCA_share.GPIO_R_DIRECTION, data=0xFFFFFFFF,
+        )
+        if channel != SCA_share.GPIO_CHANNEL or error or readback != direction:
+            raise RuntimeError(
+                f"CSM{which_csm} GPIO direction readback failed: "
+                f"channel={channel}, error={error}, "
+                f"wrote=0x{direction:08x}, read=0x{readback & 0xffffffff:08x}"
+            )
+        if verbose:
+            print(f"CSM{which_csm} GPIO_R_DIRECTION = {readback:08x}")
+            print(f"SCA GPIO init succeeds for CSM{which_csm}")
+        return True
 
-    def Mezz_enable(self,i,which_csm=0, verbose=True):
-        data = (1<<SCA_share.GPIO_JTAG_RESET)+(1<<self.gpio_tdc_mapping[i])
-        SCA_config(self.eth,sca_enable=0b0100,which_csm=which_csm,sca_address=0x00,transID=self.get_transID(),channel=SCA_share.GPIO_CHANNEL,datalen=4,command=SCA_share.GPIO_W_DATAOUT,data=data)
-        try:
-            [SCA_channel,error,data]=SCA_config(self.eth,sca_enable=0b0100,which_csm=which_csm,sca_address=0x00,transID=self.get_transID(),channel=SCA_share.GPIO_CHANNEL,datalen=2,command=SCA_share.GPIO_R_DATAOUT,data=data)
-        except Exception as e:
-            print("GPIO_R_DATAOUT failed for CSM%d" %(which_csm))
-            print(e)
-            raise
-        else:
-            if verbose:
-                print("CSM%d GPIO_R_DATAOUT = %08x" %(which_csm,data))
+    def Mezz_enable(self, i, which_csm=0, verbose=True):
+        data = (1 << SCA_share.GPIO_JTAG_RESET) | (1 << self.gpio_tdc_mapping[i])
+        channel, error, _ = SCA_config(
+            self.eth, sca_enable=0b0100, which_csm=which_csm, sca_address=0x00,
+            transID=self.get_transID(), channel=SCA_share.GPIO_CHANNEL,
+            datalen=4, command=SCA_share.GPIO_W_DATAOUT, data=data,
+        )
+        if channel != SCA_share.GPIO_CHANNEL or error:
+            raise RuntimeError(
+                f"CSM{which_csm} Mezz{i} GPIO selection failed: "
+                f"channel={channel}, error={error}"
+            )
+        channel, error, readback = SCA_config(
+            self.eth, sca_enable=0b0100, which_csm=which_csm, sca_address=0x00,
+            transID=self.get_transID(), channel=SCA_share.GPIO_CHANNEL,
+            datalen=2, command=SCA_share.GPIO_R_DATAOUT, data=data,
+        )
+        if channel != SCA_share.GPIO_CHANNEL or error or readback != data:
+            raise RuntimeError(
+                f"CSM{which_csm} Mezz{i} GPIO selection readback failed: "
+                f"channel={channel}, error={error}, "
+                f"wrote=0x{data:08x}, read=0x{readback & 0xffffffff:08x}"
+            )
+        if verbose:
+            print(f"CSM{which_csm} GPIO_R_DATAOUT = {readback:08x}")
+        return True
 
 
 
@@ -988,45 +1765,416 @@ class tab_mezz(object):
 
     def TDC_setup_dialog(self):
         # Create and show the TDC configuration popup window
-        self.TDC_setup_popup = pop_mezz_setup(self.CSM_list)
+        self.TDC_setup_popup = pop_mezz_setup(
+            self.CSM_list,
+            asd_main_thr_changed_callback=self.set_asd_main_thr,
+        )
         self.TDC_setup_popup.exec_()  # exec_() for modal behavior, show() for non-modal
         self._notify_geometry_sync("mezz configuration changed")
 
-    def get_dline_status(self):
-        bin_str=fpga_readback(self.eth, 3)
+    @staticmethod
+    def _decode_dline_status(bin_str):
+        if (
+            not isinstance(bin_str, str)
+            or len(bin_str) != 160
+            or set(bin_str) - {"0", "1"}
+        ):
+            raise ValueError("Invalid FPGA D-line status readback.")
 
-        locked_dline0 = bin_str[-86:-76]+bin_str[-66:-56]+bin_str[-46:-36]+bin_str[-26:-16]
-        locked_dline1 = bin_str[-96:-86]+bin_str[-76:-66]+bin_str[-56:-46]+bin_str[-36:-26]
-        locked_dline = ''.join(str(int(a) & int(b)) for a, b in zip(locked_dline0, locked_dline1))
-        locked_dline_reversed = locked_dline[::-1]
-        locked_dline_diff = ''.join(str(int(a) ^ int(b)) for a, b in zip(locked_dline0, locked_dline1))
-        print("locked_dline0="+locked_dline0)
-        print("locked_dline1="+locked_dline1)
-        print("locked_dline ="+locked_dline)
-        for j in range(self.CSM_per_MiniDAQ):
-            for i in range(self.mezz_per_CSM):
-                if self.csm_checkbox_list[j][i].isChecked():
-                    if locked_dline_reversed[i+20*j]=='1':
-                        self.csm_indicator_list[j][i][2].setStyleSheet("background-color: green; border: 1px solid black;")
-                    else:
-                        self.csm_indicator_list[j][i][2].setStyleSheet("background-color: red; border: 1px solid black;")
+        # Page 3 packs four uplinks as {dline1[9:0], dline0[9:0]},
+        # followed by the 8-bit uplink and downlink status fields.
+        dline0 = (
+            bin_str[-86:-76]
+            + bin_str[-66:-56]
+            + bin_str[-46:-36]
+            + bin_str[-26:-16]
+        )
+        dline1 = (
+            bin_str[-96:-86]
+            + bin_str[-76:-66]
+            + bin_str[-56:-46]
+            + bin_str[-36:-26]
+        )
+        combined = "".join(
+            str(int(first) & int(second))
+            for first, second in zip(dline0, dline1)
+        )
+        return dline0, dline1, combined[::-1]
+
+    def _selected_dline_indices(self):
+        return [
+            j * self.mezz_per_CSM + i
+            for j in range(self.CSM_per_MiniDAQ)
+            for i in range(self.mezz_per_CSM)
+            if self.csm_checkbox_list[j][i].isChecked()
+        ]
+
+    def _paint_dline_status(self, locked, selected, final=False):
+        for mezz_no in selected:
+            j, i = divmod(mezz_no, self.mezz_per_CSM)
+            if locked[mezz_no] == "1":
+                color = "green"
+            elif final:
+                color = "red"
+            else:
+                continue
+            self.set_indicator_state_by_index(
+                j, i, 2, "DLINE_status", "ok" if color == "green" else "error"
+            )
+
+    def get_dline_status(
+        self,
+        wait_for_lock=False,
+        timeout_s=10.0,
+        poll_interval_s=0.1,
+    ):
+        if not wait_for_lock:
+            # Preserve the legacy manual status button: one snapshot updates
+            # the indicators without gating any later setup operation.
+            bin_str = fpga_readback(self.eth, 3)
+            locked_dline0 = (
+                bin_str[-86:-76]
+                + bin_str[-66:-56]
+                + bin_str[-46:-36]
+                + bin_str[-26:-16]
+            )
+            locked_dline1 = (
+                bin_str[-96:-86]
+                + bin_str[-76:-66]
+                + bin_str[-56:-46]
+                + bin_str[-36:-26]
+            )
+            locked_dline = ''.join(
+                str(int(first) & int(second))
+                for first, second in zip(locked_dline0, locked_dline1)
+            )
+            locked_dline_reversed = locked_dline[::-1]
+            print("locked_dline0=" + locked_dline0)
+            print("locked_dline1=" + locked_dline1)
+            print("locked_dline =" + locked_dline)
+            for j in range(self.CSM_per_MiniDAQ):
+                for i in range(self.mezz_per_CSM):
+                    if self.csm_checkbox_list[j][i].isChecked():
+                        self.set_indicator_state_by_index(
+                            j,
+                            i,
+                            2,
+                            "DLINE_status",
+                            (
+                                "ok"
+                                if locked_dline_reversed[i + 20 * j] == '1'
+                                else "error"
+                            ),
+                        )
+            return True
+
+        selected = self._selected_dline_indices()
+        if not selected:
+            print("No selected mezzanines; skipping D-line status.")
+            return True
+
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        previous_unlocked = None
+        while True:
+            try:
+                dline0, dline1, locked = self._decode_dline_status(
+                    fpga_readback(self.eth, 3)
+                )
+            except Exception as error:
+                if time.monotonic() >= deadline:
+                    self._paint_dline_status(
+                        "0" * (self.CSM_per_MiniDAQ * self.mezz_per_CSM),
+                        selected,
+                        final=True,
+                    )
+                    print(f"D-line status read failed: {error}")
+                    return False
+                locked = "0" * (self.CSM_per_MiniDAQ * self.mezz_per_CSM)
+                dline0 = dline1 = "unavailable"
+
+            unlocked = [
+                mezz_no for mezz_no in selected if locked[mezz_no] != "1"
+            ]
+            if not unlocked:
+                self._paint_dline_status(locked, selected, final=True)
+                print("locked_dline0=" + dline0)
+                print("locked_dline1=" + dline1)
+                print("All selected D-lines are locked.")
+                return True
+
+            if unlocked and unlocked != previous_unlocked:
+                print(
+                    "Waiting for D-line lock; currently unlocked: "
+                    + ", ".join(map(str, unlocked))
+                )
+                previous_unlocked = unlocked
+            if time.monotonic() >= deadline:
+                self._paint_dline_status(locked, selected, final=True)
+                print(
+                    f"D-line lock timed out after {float(timeout_s):.1f}s; unlocked: "
+                    + ", ".join(map(str, unlocked))
+                )
+                return False
+
+            QtCore.QCoreApplication.processEvents()
+            time.sleep(
+                max(0.0, min(float(poll_interval_s), deadline - time.monotonic()))
+            )
+
+    def _set_one_tap_inputs(self, enable, filepath=None):
+        # A disable can fail after changing only some TDCs.  Mark it first so
+        # the finish handler always attempts to restore the YAML/cache masks.
+        if not enable:
+            self._one_tap_inputs_disabled = True
+        result = self.TDC_input_config(enable, filepath if enable else None)
+        if enable and result is not False:
+            self._one_tap_inputs_disabled = False
+        return result
+
+    def _selected_indicator_errors(self, status_idx, status_key):
+        """Return selected mezzanines whose requested status indicator is red."""
+        failed = []
+        for which_csm, mezz in self.selected_mezz_indices():
+            try:
+                indicator = self.csm_indicator_list[which_csm][mezz][status_idx]
+            except (IndexError, TypeError):
+                failed.append((which_csm, mezz))
+                continue
+            state = indicator.property(status_key)
+            stylesheet = indicator.styleSheet().lower()
+            if state == "error" or "background-color: red" in stylesheet:
+                failed.append((which_csm, mezz))
+        return failed
+
+    def _program_for_one_tap(
+        self,
+        label,
+        writer,
+        status_idx,
+        status_key,
+        max_reloads=3,
+    ):
+        """Program once, then reload at most three times after a red status."""
+        max_reloads = max(0, int(max_reloads))
+        for reload_count in range(max_reloads + 1):
+            result = writer()
+            failed = self._selected_indicator_errors(status_idx, status_key)
+            if result is not False and not failed:
+                return True
+
+            if reload_count >= max_reloads:
+                failed_names = ", ".join(
+                    f"CSM{which_csm} Mezz{mezz}" for which_csm, mezz in failed
+                )
+                suffix = f": {failed_names}" if failed_names else ""
+                print(
+                    f"{label} failed after the initial load and "
+                    f"{max_reloads} reloads{suffix}. Stopping one-tap setup."
+                )
+                return False
+
+            failed_names = ", ".join(
+                f"CSM{which_csm} Mezz{mezz}" for which_csm, mezz in failed
+            )
+            suffix = f" ({failed_names})" if failed_names else ""
+            print(
+                f"{label} indicator is red{suffix}; reload "
+                f"{reload_count + 1}/{max_reloads}."
+            )
+
+        return False
+
+    def oneTap_setup(self, config_path=None):
+        """Run mezzanine setup with bounded programming and D-line retries."""
+        if self._one_tap_manager is not None:
+            print("One-tap setup is already running.")
+            return self._one_tap_manager
+
+        self._one_tap_enabled_states = {
+            button: button.isEnabled() for button in self._one_tap_buttons
+        }
+        for button in self._one_tap_buttons:
+            button.setEnabled(False)
+        explicit_config = bool(config_path)
+        yaml_path = (
+            os.path.abspath(os.path.expanduser(str(config_path)))
+            if explicit_config
+            else self._selected_yaml_path()
+        )
+        dline_failures = 0
+
+        def scan_mezz_for_one_tap():
+            result = self.mezz_scan()
+            if result is False:
+                return False
+            if not any(
+                checkbox.isChecked()
+                for checkboxes in self.csm_checkbox_list
+                for checkbox in checkboxes
+            ):
+                print("No mezzanines detected; stopping one-tap setup.")
+                return False
+            return True
+
+        def wait_for_dline_lock():
+            nonlocal dline_failures
+            result = self.get_dline_status(
+                wait_for_lock=True,
+                timeout_s=10.0,
+                poll_interval_s=0.1,
+            )
+            if result is not False or manager.cancelled:
+                return result
+            dline_failures += 1
+            if dline_failures > 2:
+                print(
+                    "D-line lock is still failing after the CSM reload and "
+                    "final mezzanine load. Stopping setup."
+                )
+                return False
+
+            if dline_failures == 1:
+                print(
+                    "D-line lock failed (1/2); restarting the complete "
+                    "one-tap setup."
+                )
+            else:
+                print(
+                    "D-line lock failed (2/2); reloading the selected CSM(s) "
+                    "before the final complete mezzanine load."
+                )
+
+            # D-line checking happens while the input masks are temporarily
+            # disabled. Restore them before restarting so the next attempt
+            # begins from the intended YAML/cached masks.
+            restart_steps = [
+                (
+                    "Restore TDC inputs before one-tap restart",
+                    lambda path=yaml_path: self._set_one_tap_inputs(True, path),
+                ),
+            ]
+            if dline_failures == 2:
+                restart_steps.append(
+                    ("Reload selected CSMs", self._reload_selected_csms)
+                )
+            restart_steps.extend(one_tap_attempt_steps())
+            manager.work_queue.clear()
+            manager.work_queue.extend(restart_steps)
+            return True
+
+        programming_steps = [
+            (
+                "Program selected TDCs",
+                lambda: self._program_for_one_tap(
+                    "TDC programming",
+                    self.write_TDC_all,
+                    0,
+                    "TDC_status",
+                ),
+            ),
+            (
+                "Program selected ASDs",
+                lambda: self._program_for_one_tap(
+                    "ASD programming",
+                    self.write_ASD_all,
+                    1,
+                    "ASD_status",
+                ),
+            ),
+            ("Disable TDC inputs", lambda: self._set_one_tap_inputs(False)),
+            ("Reset FPGA", self.fpga_global_reset),
+            ("Wait for D-line lock", wait_for_dline_lock),
+        ]
+
+        def one_tap_attempt_steps():
+            attempt_steps = [
+                (
+                    "Reset mezzanine status",
+                    lambda: self.reset_status(preserve_selection=True),
+                ),
+                ("Load chamber geometry", self.load_geometry_for_setup),
+                ("Scan mezzanines", scan_mezz_for_one_tap),
+                *programming_steps,
+                (
+                    "Enable TDC inputs",
+                    lambda path=yaml_path: self._set_one_tap_inputs(True, path),
+                ),
+                ("Dump effective mezzanine config", self.debug_dump_effective_mezz_config),
+                ("Check all TDC status", self.check_all_TDC_status),
+                ("Check all ASD status", self.check_all_ASD_status),
+            ]
+            if explicit_config or self.use_spec.isChecked():
+                attempt_steps.insert(
+                    0,
+                    (
+                        "Apply TDC/ASD YAML settings",
+                        lambda path=yaml_path, force=explicit_config:
+                        self.apply_settings_from_file(path, force=force),
+                    ),
+                )
+            return attempt_steps
+
+        steps = one_tap_attempt_steps()
+        manager = SequentialManager(steps, delay_ms=1000)
+        self._one_tap_manager = manager
+        manager.finished.connect(
+            lambda mgr=manager, path=yaml_path: self._finish_one_tap(mgr, path)
+        )
+        manager.main_run()
+        return manager
+
+    def _finish_one_tap(self, manager, restore_path=None):
+        # Never leave inputs disabled after a later task fails or is cancelled.
+        if self._one_tap_inputs_disabled:
+            try:
+                restored = self._set_one_tap_inputs(
+                    True,
+                    restore_path
+                    if restore_path is not None
+                    else self._selected_yaml_path(),
+                )
+                if restored is False:
+                    print(
+                        "Failed to verify TDC input restoration after one-tap setup."
+                    )
+            except Exception as error:
+                print("Failed to restore TDC inputs after one-tap setup:", error)
+        if self._one_tap_manager is manager:
+            self._one_tap_manager = None
+        for button, was_enabled in self._one_tap_enabled_states.items():
+            button.setEnabled(was_enabled)
+        self._one_tap_enabled_states = {}
     
-    def reset_status(self):
+    def reset_status(self, *, preserve_selection=False):
+        self._last_mezz_scan_failed_checked = []
         self._suspend_geometry_sync = True
         try:
             for j in range(self.CSM_per_MiniDAQ):
-                self.CSM_list[j].TDC_enable[0] = self.mezz_per_CSM * '1'
+                if not preserve_selection:
+                    self.CSM_list[j].TDC_enable[0] = self.mezz_per_CSM * '1'
                 for i in range(self.mezz_per_CSM):
-                    self.csm_checkbox_list[j][i].setChecked(True)
-                    self.csm_checkbox_list[j][i].setStyleSheet("")
+                    if not preserve_selection:
+                        self.csm_checkbox_list[j][i].setChecked(True)
+                    self.set_checkbox_style(j, i, "")
                     for k in range(3):
-                        self.csm_indicator_list[j][i][k].setStyleSheet("background-color: lightgray; border: 1px solid black;")
+                        status_key = ("TDC_status", "ASD_status", "DLINE_status")[k]
+                        self.set_indicator_state_by_index(j, i, k, status_key, "off")
                 self._sync_select_all_checkbox(j)
         finally:
             self._suspend_geometry_sync = False
         self._notify_geometry_sync("mezz status and selection reset")
+        return True
 
     def fpga_global_reset(self):
         fpga_config(self.eth, 5, [1])
         fpga_config(self.eth, 5, [0])
         print("Glocal reset sent")
+        return True
+
+    def _connect_mezz_scas(self, which_csm):
+        # SCA1 drives mezz JTAG; SCA2 selects the mezz via GPIO. Connect on
+        # every setup attempt, including after a board reset or failed scan.
+        SCA_connect_checked(
+            self.eth, self.get_transID, sca_enable=0b0110,
+            which_csm=which_csm, sca_address=0,
+        )

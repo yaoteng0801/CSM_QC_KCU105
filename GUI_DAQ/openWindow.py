@@ -1,4 +1,4 @@
-# GUI_DAQ_init.py
+# openWindow.py
 import win_runtime  # noqa: F401 - Windows: newest C++ runtime before PyQt5 (no-op elsewhere)
 from MainWindow import Ui_MainWindow
 
@@ -117,6 +117,24 @@ class StartQT5(QtWidgets.QMainWindow):
             self.backend.run_finished.connect(self.finishRunLog)
 
     def closeEvent(self, event):
+        if not getattr(self, "_exit_confirmed", False):
+            answer = QtWidgets.QMessageBox.question(
+                self, "Exit MiniDAQ", "Are you sure you want to exit MiniDAQ?",
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+                QtWidgets.QMessageBox.No,
+            )
+            if answer != QtWidgets.QMessageBox.Yes:
+                event.ignore()
+                return
+            # Cleanup can defer closing until discovery/monitor workers stop.
+            # Their close callbacks must not ask for confirmation a second time.
+            self._exit_confirmed = True
+        express = getattr(getattr(self, "ui", None), "tab_express_inst", None)
+        targets = getattr(express, "jtag_targets", None)
+        if targets is not None and targets.is_scanning():
+            targets.cancel(on_finished=self.close)
+            event.ignore()
+            return
         combined = getattr(getattr(self, "ui", None), "tab_monitor_inst", None)
         if combined is not None and combined.worker is not None:
             combined.stop()

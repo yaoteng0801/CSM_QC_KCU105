@@ -68,6 +68,7 @@ class DecodeSnapshot:
     triggers: int
     hits_total: int
     valid_events: int
+    non_empty_events: int
     raw_hit_ch_count: Optional[np.ndarray]
     event_hit_count_hist: Optional[np.ndarray]
 
@@ -267,6 +268,7 @@ class DecodeThread(QtCore.QThread):
         self._trg = 0
         self._hit_total = 0
         self._valid_events = 0
+        self._non_empty_events = 0
 
         self._err_eid = 0
         self._err_hit = 0
@@ -668,6 +670,8 @@ class DecodeThread(QtCore.QThread):
             chambers=chambers,
         )
         self._valid_events += 1
+        if int(hit_expected) > 0:
+            self._non_empty_events += 1
         self.buf.push(ev)
         self.event_ready.emit(ev)
         self._reset_event()
@@ -1133,6 +1137,7 @@ class DecodeThread(QtCore.QThread):
                 triggers=int(native["triggers"]),
                 hits_total=int(native["hits_total"]),
                 valid_events=int(native["valid_events"]),
+                non_empty_events=int(native["non_empty_events"]),
                 raw_hit_ch_count=native["raw_hit_ch_count"],
                 event_hit_count_hist=native["event_hit_count_hist"],
                 overflow_cnt=native["overflow_cnt"],
@@ -1196,6 +1201,7 @@ class DecodeThread(QtCore.QThread):
             triggers=self._trg,
             hits_total=self._hit_total,
             valid_events=self._valid_events,
+            non_empty_events=self._non_empty_events,
             raw_hit_ch_count=selected("ch_hits", self._hit_ch_all),
             event_hit_count_hist=selected("event_hits", self._event_hit_count_hist),
             overflow_cnt=arr(self._ovf, copy=True),

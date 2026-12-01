@@ -59,6 +59,7 @@ class UplinkReadyPollTests(unittest.TestCase):
 
     def test_load_resets_rx_then_starts_poll_without_immediate_status(self):
         self.tab.worker_lpGBT = Mock()
+        self.tab.slave_control = Mock(return_value=True)
         self.tab.fpga_physical_rx_reset = Mock()
         with patch.object(self.tab, "_start_uplink_ready_poll") as start:
             ordered = Mock()

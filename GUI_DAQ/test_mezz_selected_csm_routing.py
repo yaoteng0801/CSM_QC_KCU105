@@ -6,6 +6,11 @@ from tab_mezz import tab_mezz
 
 
 class MezzSelectedCSMRoutingTests(unittest.TestCase):
+    def setUp(self):
+        connect_patch = patch("tab_mezz.SCA_connect_checked")
+        self.connect = connect_patch.start()
+        self.addCleanup(connect_patch.stop)
+
     @staticmethod
     def _controller():
         controller = object.__new__(tab_mezz)

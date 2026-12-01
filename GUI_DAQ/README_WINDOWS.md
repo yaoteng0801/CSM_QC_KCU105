@@ -1,8 +1,9 @@
 # MiniDAQ GUI on Windows
 
 Copied from `phase2_MiniDAQ/GUI_DAQ` at commit `124dc6d` (2026-09-23), made to
-run on Windows, then updated to upstream `1654ccb` (2026-11-03) by a three-way
-merge (base `124dc6d`). On Linux every file behaves exactly as upstream: all Windows code
+run on Windows, then updated by three-way merges to upstream `1654ccb`
+(2026-11-03, base `124dc6d`) and `c374269` (2026-12-01, base `1654ccb`).
+Upstream renamed `GUI_DAQ_init.py` to `openWindow.py` in `c374269`. On Linux every file behaves exactly as upstream: all Windows code
 sits behind `sys.platform == "win32"` checks.
 
 ## Why the upstream GUI is Linux-only
@@ -30,15 +31,26 @@ Output is unchanged: same `.dat` words, same `MINIDAQ_STATS` / status lines.
 (`test_isolated_hits.NativeIsolationTests`) against the Windows code.
 
 Files changed from upstream: `ethernet_jtag_protocol.py`, `CaptureThread.py`,
-`tab_capture.py`, `tab_lpgbt.py` (interface label), `tab_csm.py` and `tab_sca.py`
+`tab_capture.py`, `tab_lpgbt.py` (interface label, default bitstream path), `tab_csm.py` and `tab_sca.py`
 (matplotlib temp dir), `Worker_lpGBT.py` and `tab_elink.py` (CSV files found
-next to the script, so the GUI can start from any directory), `GUI_DAQ_init.py`
+next to the script, so the GUI can start from any directory), `openWindow.py`
 (imports `win_runtime` first), `native_decoder/setup.py` and `cppfit/setup.py`
 (MSVC options), `pop_prbs.py` and `pop_link_setup.py` (readback pages 6-8 decoded
 for the link count `firmware_links.py` detects, any MiniDAQ build; not Windows
 specific, worth sending upstream). New: `firmware_links.py`, `test_firmware_links.py`, `win_pcap.py`,
 `win_capture.py`, `isolated_hit_filter.py`, `win_runtime.py`, `test_win_capture.py`, `cppfit/msvc_compat.h`,
-`install_windows.ps1`, `requirements-windows.txt`, this file.
+`install_windows.ps1`, `requirements-windows.txt`, `setup_new_pc.ps1`/`.bat`, this file.
+
+Upstream `c374269` adds a trailer limit ("Maximum trailers to capture", on by
+default at 10,000,000) to the Linux capture helper; `win_capture.py` has the same
+limit (`--max-trailers`), so a capture stops at the same word on both systems.
+
+Upstream `c374269` imports `vivado_programmer.py` but did not commit it.
+`tab_express.py` and `jtag_target_selector.py` therefore import it inside a
+`try`: until upstream adds the file, the Express Setup tab's MiniDAQ programming
+and JTAG scan print "vivado_programmer.py is missing" and everything else works.
+Remove that fallback once the file arrives. (On the KCU105, program the MiniDAQ
+FPGA with `tcl/program_kcu105.tcl` instead.)
 
 C++ extensions with MSVC: both build with Visual Studio 2022 Build Tools.
 `trackfit_cpp.cpp` uses the POSIX `ssize_t`, supplied by the force-included
@@ -48,7 +60,7 @@ C++ extensions with MSVC: both build with Visual Studio 2022 Build Tools.
 GUI on import (access violation in `import native_decoder_cpp`).
 Third-party extensions have the same problem: `awkward_cpp` (used by `uproot`
 for ROOT RT files) crashes when imported after PyQt5. `win_runtime.py`, imported
-first by `GUI_DAQ_init.py`, loads the newer `msvcp140.dll` from System32 before
+first by `openWindow.py`, loads the newer `msvcp140.dll` from System32 before
 PyQt5 so every module shares it.
 
 ## Updating to a newer upstream
@@ -60,9 +72,10 @@ when `native_decoder.cpp` changes (close the GUI first: Windows locks the
 loaded `.pyd`).
 
 Run the unit tests with `.\.venv\Scripts\python.exe -m win_runtime` (the same
-runtime preload, then `unittest discover`). 2026-11-04, upstream `1654ccb` plus
-the CSM QC page: all pass except `NativeIsolationTests` (g++). The GUI starts
-with 11 tabs (CSM and SCA monitoring are one Monitoring tab upstream).
+runtime preload, then `unittest discover`). 2026-12-01, upstream `c374269` plus
+the CSM QC page: 418 tests, all pass except `NativeIsolationTests` (g++) and the
+three that import the missing `vivado_programmer.py` (`test_vivado_programmer`,
+`test_jtag_target_selector`, one in `test_express_setup`).
 
 ## CSM QC page
 
@@ -70,11 +83,24 @@ with 11 tabs (CSM and SCA monitoring are one Monitoring tab upstream).
 They also add small hooks to `tab_lpgbt.py` (result callbacks on the IDCODE and
 programming starts), `Worker_Monitor.py` and `tab_monitor.py` (`scan_limit`) and
 `MainWindow.py` (the tab and `show_adc_plots`). Keep these when merging upstream.
+QC scans mezzanines in the mezz page's "auto" mode (just the checked boxes) and
+restores the operator's mode afterwards, so the scan's own "expected mezzanines"
+dialog does not appear; QC asks about missing mezzanines itself.
 Results go to `<output>/<serial>/<operator>/YYYYMMDDHHMM/`: `qc_summary.txt`,
 `qc_summary.json`, `qc_log.txt`, the monitoring CSV and plot, `plots/ADC_overall/`
 and the capture's run folder. A failed step offers **Redo this step** (after
-making the hardware safe) or **Stop QC**. A target BER of 0 skips that
-measurement; the configuration still runs. PRBS or D-line errors clear the
+making the hardware safe) or **Stop QC**. The page sets the number of
+monitoring runs (default 20) and the spectra run (default 30 to 60 s, at least
+20 triggers). Each of PRBS, BER monitor, Monitoring and Spectra run has a
+**Skip** box. A skipped PRBS or BER monitor works as a target BER of 0: the
+configuration still runs, only the measurement is left out. A skipped
+monitoring or spectra run leaves that step out. Skipped steps show blue and
+read SKIPPED in the report, with the reason ("skipped by the operator" or
+"target BER 0"); `qc_summary.txt` has a `Skipped:` line and the PASS pop-up
+names them. The spectra run uses the Ethernet Capture page's
+**Triggered_internal** profile (selected through the page, so its run-mode
+registers are written; the operator's profile comes back afterwards) and fails
+when any detected TDC has no hits in its ADC plot. Monitoring scans every 3 s. PRBS or D-line errors clear the
 count and the measurement starts again, up to 3 times, before the step fails. `PRBS_LINE_RATE_BPS` in `csm_qc.py` is 12.8e9 as the
 QC procedure specifies; the transceivers themselves run at 10.24 Gb/s.
 
@@ -104,7 +130,7 @@ settings only" for the external-trigger editor and the FPGA ignores writes to
 2. Start the GUI:
 
    ```powershell
-   .\.venv\Scripts\python.exe GUI_DAQ_init.py
+   .\.venv\Scripts\python.exe openWindow.py
    ```
 
 3. On the **Ethernet Capture** tab select the adapter cabled to the KCU105

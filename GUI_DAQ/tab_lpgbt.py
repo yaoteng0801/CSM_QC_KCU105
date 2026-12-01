@@ -11,6 +11,8 @@ from triggerless_filters import SIGNATURE, ERRORS
 from fpga_diagnostics import read_snapshot
 from external_trigger import apply_config as apply_trigger_config, read_config as read_trigger_config
 from pop_BER import pop_BER
+from SequentialWorker import SequentialManager
+from sync_utils import ListenerSet
 
 import os
 import sys
@@ -20,13 +22,16 @@ import pandas as pd
 
 from Worker_lpGBT import *
 from Worker_load_CSM_bit_ethernet import Worker_load_CSM_bit_ethernet
-from Worker_read_CSM_idcode_ethernet import (
-    Worker_read_CSM_idcode_ethernet,
-)
+from Worker_read_CSM_idcode_ethernet import Worker_read_CSM_idcode_ethernet
 
 
 class tab_lpgbt(object):
     """docstring for rad_tab"""
+
+    LPGBT_RETRY_DELAY_S = 1.0
+    EXPRESS_SLAVE_SETTLE_S = 1.0
+    EXPRESS_SLAVE_READY_TIMEOUT_S = 2.0
+    SETUP_READY_TIMEOUT_S = 2.0
 
     def __init__(
         self,
@@ -47,6 +52,9 @@ class tab_lpgbt(object):
         self._link_ready_timer.timeout.connect(self._poll_loaded_uplink_ready)
         self._link_ready_poll = None
         self.miniDAQ_reg = MiniDAQ_reg()
+        self.link_indicator_listeners = ListenerSet()
+        self.fpga_progress_listeners = ListenerSet()
+        self._express_tab = None
         self.default_file = os.path.join(
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
             'bitstreams', 'lpgbtcsm_fpga_top.bit',
@@ -56,7 +64,24 @@ class tab_lpgbt(object):
         self.thread_read_CSM_idcode = None
         self.worker_read_CSM_idcode = None
         self._fpga_idcode_buttons = []
+        self._fpga_progress_bars = []
+        self._fpga_active_csm = None
+        self._fpga_programming_succeeded = False
+        self._uplink_ready = [False] * 4
+        self._load_all_manager = None
+        self._load_all_buttons = []
+        self._load_all_enabled_states = {}
         self.setup_UI(MainWindow)
+
+    def apply_saved_minidaq_parameters(self):
+        """Stop the DAQ and program persistent controls, never replaying pulses."""
+        with ethernet_exclusive_session(self.eth):
+            fpga_config(self.eth, 40, [0])
+            self.miniDAQ_reg.set_named_value('run_enable', 0)
+            for address, name, _width, value in self.miniDAQ_reg.register_table:
+                if name in self.miniDAQ_reg.INI_PARAMETERS and name not in self.miniDAQ_reg.RESTORE_EXCLUDED:
+                    fpga_config(self.eth, address, value_to_list(value))
+        print('Saved MiniDAQ parameters restored to FPGA')
 
     def set_ethernet_client(self, eth):
         self.eth = eth
@@ -78,12 +103,28 @@ class tab_lpgbt(object):
             button.clicked.connect(slot)
             if tooltip:
                 button.setToolTip(tooltip)
+            self._load_all_buttons.append(button)
             return button
 
         # ---------------- lpGBT configuration ----------------
         config_group = QtWidgets.QGroupBox("lpGBT Configuration")
-        config_layout = QtWidgets.QHBoxLayout(config_group)
+        config_layout = QtWidgets.QVBoxLayout(config_group)
         config_layout.setSpacing(12)
+
+        self.pushButton_load_all = action_button(
+            "Load all",
+            self.setupCSM,
+            "Load both master and slave lpGBTs for CSM0 and CSM1 in order.",
+        )
+        config_layout.addWidget(
+            self.pushButton_load_all,
+            0,
+            QtCore.Qt.AlignLeft,
+        )
+
+        csm_row_layout = QtWidgets.QHBoxLayout()
+        csm_row_layout.setSpacing(12)
+        config_layout.addLayout(csm_row_layout)
 
         for which_csm in range(2):
             csm_group = QtWidgets.QGroupBox(f"CSM{which_csm}")
@@ -92,25 +133,25 @@ class tab_lpgbt(object):
 
             master_label = QtWidgets.QLabel("Master lpGBT")
             master_load = action_button(
-                "Load configuration",
+                "Load",
                 partial(self.load_lpgbt, which_csm, 1),
                 f"Load the CSM{which_csm} master lpGBT configuration file.",
             )
-            slave_checkbox = QtWidgets.QCheckBox("Enable slave link")
-            slave_checkbox.stateChanged.connect(partial(self.slave_control, which_csm))
+            slave_label = QtWidgets.QLabel("Slave lpGBT")
             slave_load = action_button(
-                "Load configuration",
-                partial(self.load_lpgbt, which_csm, 0),
-                f"Load the CSM{which_csm} slave lpGBT configuration file.",
+                "Load",
+                partial(self.configure_lpgbt_link, which_csm, 0, poll_ready=True),
+                f"Enable the CSM{which_csm} slave link, then load and verify "
+                "the slave lpGBT configuration over Ethernet.",
             )
 
             csm_layout.addWidget(master_label, 0, 0)
             csm_layout.addWidget(master_load, 0, 1)
-            csm_layout.addWidget(slave_checkbox, 1, 0)
+            csm_layout.addWidget(slave_label, 1, 0)
             csm_layout.addWidget(slave_load, 1, 1)
-            config_layout.addWidget(csm_group, 1)
+            csm_row_layout.addWidget(csm_group, 1)
 
-            self.uplink_status_component.extend((master_label, slave_checkbox))
+            self.uplink_status_component.extend((master_label, slave_label))
 
         self.gridLayout.addWidget(config_group, 0, 0, 1, 2)
 
@@ -135,69 +176,59 @@ class tab_lpgbt(object):
         diagnostics_layout.addWidget(link_setup_button)
         self.gridLayout.addWidget(diagnostics_group, 1, 0, 1, 2)
 
-        # ---------------- FPGA programming ----------------
-        fpga_group = QtWidgets.QGroupBox("FPGA Programming")
+        # ---------------- CSM FPGA programming ----------------
+        fpga_group = QtWidgets.QGroupBox("CSM FPGA Programming")
         fpga_layout = QtWidgets.QGridLayout(fpga_group)
         fpga_layout.setColumnStretch(1, 1)
-        fpga_layout.setColumnStretch(2, 1)
+        fpga_layout.setColumnStretch(3, 2)
 
-        self.file_path_box = QtWidgets.QLineEdit()
-        self.file_path_box.setText(self.default_file)
+        self.file_path_box = QtWidgets.QLineEdit(self.default_file)
         self.file_path_box.setPlaceholderText("Select a Xilinx .bit file")
         browse_button = action_button("Browse…", self.open_file_dialog)
         fpga_layout.addWidget(QtWidgets.QLabel("Bitstream file"), 0, 0)
         fpga_layout.addWidget(self.file_path_box, 0, 1, 1, 3)
         fpga_layout.addWidget(browse_button, 0, 4)
 
-        idcode_tooltip = (
-            "Read the CSM FPGA IDCODE through Ethernet and the selected "
-            "SCA0 JTAG path to confirm that the FPGA is present."
-        )
-        ethernet_program_tooltip = (
-            "Send 1408-byte CRC-protected chunks through the Ethernet interface "
-            "selected on the Ethernet Capture tab. The FPGA performs the SCA "
-            "JTAG sequence and acknowledges each completed chunk."
-        )
         for which_csm, row in ((0, 1), (1, 2)):
-            csm_status_label = QtWidgets.QLabel(f"CSM{which_csm}")
-            fpga_layout.addWidget(csm_status_label, row, 0)
-            self.fpga_status_component.append(csm_status_label)
+            status_label = QtWidgets.QLabel(f"CSM{which_csm}")
+            self.fpga_status_component.append(status_label)
             read_button = action_button(
                 "Read IDCODE",
                 partial(self.read_fpga_id, which_csm),
-                idcode_tooltip,
+                f"Read CSM{which_csm} FPGA IDCODE through Ethernet and SCA0 JTAG.",
             )
             self._fpga_idcode_buttons.append(read_button)
-            ethernet_program_button = action_button(
-                "Program via Ethernet",
+            program_button = action_button(
+                "Load CSM bit",
                 partial(self.load_fpga_bit_ethernet, which_csm),
-                ethernet_program_tooltip,
+                f"Program CSM{which_csm} FPGA through Ethernet and SCA0 JTAG.",
             )
+            progress_bar = QtWidgets.QProgressBar()
+            progress_bar.setValue(0)
+            self._fpga_progress_bars.append(progress_bar)
+            fpga_layout.addWidget(status_label, row, 0)
             fpga_layout.addWidget(read_button, row, 1)
-            fpga_layout.addWidget(ethernet_program_button, row, 2, 1, 3)
+            fpga_layout.addWidget(program_button, row, 2)
+            fpga_layout.addWidget(progress_bar, row, 3)
             if which_csm == 0:
-                self.pushButton_load_CSM0_bit_ethernet = ethernet_program_button
+                self.pushButton_load_CSM0_bit_ethernet = program_button
+                self.progress_bar_0 = progress_bar
             else:
-                self.pushButton_load_CSM1_bit_ethernet = ethernet_program_button
+                self.pushButton_load_CSM1_bit_ethernet = program_button
+                self.progress_bar_1 = progress_bar
 
         self.ethernet_interface_label = QtWidgets.QLabel()
         self.ethernet_interface_label.setTextInteractionFlags(
             QtCore.Qt.TextSelectableByMouse
         )
         fpga_layout.addWidget(QtWidgets.QLabel("Ethernet interface"), 3, 0)
-        fpga_layout.addWidget(self.ethernet_interface_label, 3, 1, 1, 4)
+        fpga_layout.addWidget(self.ethernet_interface_label, 3, 1, 1, 3)
         self.refresh_ethernet_device_label()
-
-        self.progress_bar = QtWidgets.QProgressBar()
-        self.progress_bar.setValue(0)
         self.pushButton_cancel_CSM_bit = action_button(
-            "Cancel programming",
-            self.cancel_load_CSM_bit,
+            "Cancel programming", self.cancel_load_CSM_bit
         )
         self.pushButton_cancel_CSM_bit.setEnabled(False)
-        fpga_layout.addWidget(QtWidgets.QLabel("Progress"), 4, 0)
-        fpga_layout.addWidget(self.progress_bar, 4, 1, 1, 3)
-        fpga_layout.addWidget(self.pushButton_cancel_CSM_bit, 4, 4)
+        fpga_layout.addWidget(self.pushButton_cancel_CSM_bit, 3, 4)
         self.gridLayout.addWidget(fpga_group, 2, 0, 1, 2)
 
         # ---------------- reset and MiniDAQ controls ----------------
@@ -229,44 +260,14 @@ class tab_lpgbt(object):
         sectionLayout.addWidget(buttonWindow)
 
     def _set_uplink_text_ready(self, link_index, ready):
+        if 0 <= link_index < len(self._uplink_ready):
+            self._uplink_ready[link_index] = bool(ready)
         if 0 <= link_index < len(self.uplink_status_component):
             self.uplink_status_component[link_index].setStyleSheet(
                 "background-color: cyan;" if ready else ""
             )
-
-    def _set_fpga_status_ready(self, which_csm, ready):
-        if 0 <= which_csm < len(self.fpga_status_component):
-            self.fpga_status_component[which_csm].setStyleSheet(
-                "background-color: cyan;" if ready else ""
-            )
-
-    def set_ethernet_device(self, device):
-        self._ethernet_device = str(device or "").strip()
-        self.refresh_ethernet_device_label()
-
-    def current_ethernet_device(self):
-        if self._ethernet_device_callback is not None:
-            try:
-                device = str(self._ethernet_device_callback() or "").strip()
-            except Exception:
-                device = ""
-            if device:
-                self._ethernet_device = device
-        return self._ethernet_device
-
-    def refresh_ethernet_device_label(self):
-        if not hasattr(self, "ethernet_interface_label"):
-            return
-        device = self.current_ethernet_device()
-        text = device
-        if sys.platform == "win32" and device.startswith("\\Device\\"):
-            try:
-                import win_pcap
-                text = win_pcap.describe_device(device)
-            except Exception:
-                pass
-        self.ethernet_interface_label.setText(
-            text if text else "No interface selected"
+        self.link_indicator_listeners.notify(
+            link_index, "green" if ready else "red"
         )
 
     def BER_dialog_setup(self):
@@ -291,14 +292,34 @@ class tab_lpgbt(object):
 
     def DAQ_start(self):
         self._set_minidaq_register("run_enable", 1)
+        last_error = None
+        for attempt in range(1, 4):
+            try:
+                running = (self._read_fpga_value(1) >> 25) & 1
+                if running:
+                    print("run_enable verified as 1")
+                    return
+                last_error = RuntimeError(
+                    "FPGA refused run_enable; verify geometry and filter configuration"
+                )
+            except Exception as error:
+                last_error = error
+                recover = getattr(self.eth, "recover_transport", None)
+                if callable(recover):
+                    recover()
+
+            if attempt < 3:
+                print(
+                    "DAQ start verification attempt "
+                    f"{attempt}/3 failed: {last_error}; retrying readback."
+                )
+                time.sleep(0.05 * attempt)
+
         try:
-            running = (self._read_fpga_value(1) >> 25) & 1
-            if not running:
-                raise RuntimeError("FPGA refused run_enable; verify geometry and filter configuration")
-        except Exception:
             self.DAQ_stop()
-            raise
-        print("run_enable verified as 1")
+        except Exception as cleanup_error:
+            print(f"[ERROR] Failed to clear run_enable after DAQ start failure: {cleanup_error}")
+        raise last_error
 
     @ethernet_locked_method
     def DAQ_stop(self):
@@ -453,6 +474,37 @@ class tab_lpgbt(object):
 
     def current_enable_hit(self):
         return self._current_minidaq_register("enable_hit")
+
+    def disable_internal_trigger(self):
+        """Stop the periodic internal trigger and verify both FPGA bits are clear."""
+        register_names = ("enable_hit", "en_int_trigger")
+        last_error = None
+        for attempt in range(1, 4):
+            try:
+                # Stop pulse generation before disconnecting the internal source.
+                for name in register_names:
+                    self._set_minidaq_register(name, 0)
+                readback = self._read_fpga_value(1)
+                enable_hit = (readback >> 23) & 1
+                en_int_trigger = (readback >> 24) & 1
+                if enable_hit == 0 and en_int_trigger == 0:
+                    print("Internal trigger switched off: enable_hit=0, en_int_trigger=0")
+                    return True
+                last_error = RuntimeError(
+                    "FPGA trigger readback remains on: "
+                    f"enable_hit={enable_hit}, en_int_trigger={en_int_trigger}"
+                )
+            except Exception as error:
+                last_error = error
+            if attempt < 3:
+                recover = getattr(self.eth, "recover_transport", None)
+                if callable(recover):
+                    try:
+                        recover()
+                    except Exception:
+                        pass
+                time.sleep(0.05 * attempt)
+        raise RuntimeError(f"Could not disable internal trigger after 3 attempts: {last_error}")
 
     def current_triggerless_event_settings(self):
         return (
@@ -742,8 +794,9 @@ class tab_lpgbt(object):
 
     def update_status(self):
         bin_str = None
+        # print(bin_str)
         try:
-            bin_str = fpga_readback(self.eth, 3)
+            bin_str=fpga_readback(self.eth, 3)
             if not isinstance(bin_str, str) or len(bin_str) < 24:
                 raise ValueError(
                     "invalid FPGA link-status readback length: %s"
@@ -803,17 +856,133 @@ class tab_lpgbt(object):
         self._set_uplink_text_ready(link_index, False)
         print(f"Uplink {link_index} ready not confirmed within 1 second (3 consecutive reads required).")
 
+    def _wait_uplink_ready(self, link_index, timeout_s):
+        deadline = time.monotonic() + timeout_s
+        last_status = "no valid FPGA status readback"
+        consecutive_ready = 0
+        while True:
+            try:
+                status = fpga_readback(self.eth, 3)
+                if isinstance(status, str) and len(status) == 160 and not set(status) - {'0', '1'}:
+                    ready_bits = int(status[-16:-8], 2)
+                    if ready_bits & (1 << link_index):
+                        consecutive_ready += 1
+                        if consecutive_ready >= 3 and time.monotonic() <= deadline:
+                            return True
+                    else:
+                        consecutive_ready = 0
+                    last_status = f"uplink ready bits 0x{ready_bits:02X}"
+                else:
+                    consecutive_ready = 0
+            except Exception as error:
+                consecutive_ready = 0
+                last_status = str(error)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                print(f"[WARN] Uplink {link_index} did not become ready: {last_status}.")
+                return False
+            time.sleep(min(0.1, remaining))
 
-    def load_lpgbt(self,which_csm,is_master):
+    def load_lpgbt(self,which_csm,is_master, *, verify_slave=False, poll_ready=True):
+        """Load one module, resetting and pausing before up to two retries."""
         self._link_ready_timer.stop()
         self._link_ready_poll = None
-        self.worker_lpGBT.load_lpgbt_config(
-            which_csm=which_csm,
-            is_master=is_master,
-        )
         link_index = which_csm * 2 + (0 if is_master else 1)
-        self.fpga_physical_rx_reset()
-        self._start_uplink_ready_poll(link_index)
+        module = f"CSM{which_csm} {'master' if is_master else 'slave'} lpGBT"
+        strict_slave = bool(verify_slave and not is_master)
+        require_ready = strict_slave or not poll_ready
+        max_attempts = 3
+        for attempt in range(1, max_attempts + 1):
+            self._set_uplink_text_ready(link_index, False)
+            if attempt > 1:
+                print(f"Resetting uplinks before retrying {module}.")
+                try:
+                    self.fpga_physical_rx_reset()
+                except Exception as error:
+                    print(f"[ERROR] Cannot reset uplinks for {module}: {error}. Stopping.")
+                    return False
+                print(f"Waiting {self.LPGBT_RETRY_DELAY_S:g}s before retrying {module}.")
+                time.sleep(self.LPGBT_RETRY_DELAY_S)
+            print(f"Loading {module}: attempt {attempt}/{max_attempts}.")
+            try:
+                if not is_master and self.slave_control(which_csm, QtCore.Qt.Checked) is False:
+                    load_success = False
+                else:
+                    if strict_slave:
+                        # Express reaches the slave immediately after master
+                        # setup; allow the newly enabled optical link to settle.
+                        time.sleep(self.EXPRESS_SLAVE_SETTLE_S)
+                    load_success = self.worker_lpGBT.load_lpgbt_config(
+                        which_csm=which_csm,
+                        is_master=is_master,
+                        require_verified=strict_slave,
+                    )
+                if load_success:
+                    # Retain the RX reset required after programming.
+                    self.fpga_physical_rx_reset()
+                    if require_ready and not self._wait_uplink_ready(
+                        link_index, self.SETUP_READY_TIMEOUT_S
+                    ):
+                        print(f"[WARN] {module} configuration sent, but its uplink readiness was not confirmed.")
+                        load_success = False
+                    if (load_success and require_ready
+                            and getattr(self.worker_lpGBT, "last_config_verified", None) is False):
+                        print(f"{module} uplink ready; verifying the bootstrap configuration.")
+                        load_success = self.worker_lpGBT.load_lpgbt_config(
+                            which_csm=which_csm, is_master=is_master, require_verified=True,
+                        )
+                        if load_success:
+                            self.fpga_physical_rx_reset()
+                            load_success = self._wait_uplink_ready(link_index, self.SETUP_READY_TIMEOUT_S)
+                if load_success:
+                    # Manual loads confirm three consecutive ready samples after RX reset.
+                    # Express and Load all retain their synchronous completion checks.
+                    if poll_ready:
+                        self._start_uplink_ready_poll(link_index)
+                    else:
+                        self._set_uplink_text_ready(link_index, True)
+                    return True
+            except Exception as error:
+                print(f"[ERROR] {module} attempt {attempt}/{max_attempts}: {error}")
+            print(f"[WARN] {module} loading failed on attempt {attempt}/{max_attempts}.")
+        print(f"[ERROR] {module} failed after {max_attempts} attempts. Stopping.")
+        return False
+
+    def configure_lpgbt_link(self, which_csm, is_master, *, verify_slave=False, poll_ready=False):
+        """Configure one lpGBT over Ethernet and report programming success."""
+        return self.load_lpgbt(
+            which_csm, is_master, verify_slave=verify_slave, poll_ready=poll_ready
+        )
+
+    def setupCSM(self):
+        """Load all lpGBTs while preventing overlapping Ethernet setup runs."""
+        if self._load_all_manager is not None:
+            print("Load all is already running.")
+            return self._load_all_manager
+        self._load_all_enabled_states = {
+            control: control.isEnabled() for control in self._load_all_buttons
+        }
+        for button in self._load_all_buttons:
+            button.setEnabled(False)
+        tasks = [
+            ("CSM0 master lpGBT", lambda: self.configure_lpgbt_link(0, 1)),
+            ("CSM0 slave lpGBT", lambda: self.configure_lpgbt_link(0, 0)),
+            ("CSM1 master lpGBT", lambda: self.configure_lpgbt_link(1, 1)),
+            ("CSM1 slave lpGBT", lambda: self.configure_lpgbt_link(1, 0)),
+            ("Check lpGBT link status", self.update_status),
+        ]
+        manager = SequentialManager(tasks, delay_ms=25)
+        self._load_all_manager = manager
+        manager.finished.connect(lambda mgr=manager: self._finish_load_all(mgr))
+        manager.main_run()
+        return manager
+
+    def _finish_load_all(self, manager):
+        if self._load_all_manager is manager:
+            self._load_all_manager = None
+        for control, was_enabled in self._load_all_enabled_states.items():
+            control.setEnabled(was_enabled)
+        self._load_all_enabled_states = {}
 
     # def slave_control0(self):
     #     self.slave_control(which_csm=self.comboBox_ICselect.currentIndex() // 2, set_enable=self.checkBox_enable_vtrx_slave0.isChecked())
@@ -895,7 +1064,7 @@ class tab_lpgbt(object):
 
         transaction_count_reg = LpgbtRegisterMapV1.I2CM1TRANCNT.address
         if checked_read("read initial I2CM1 transaction count", transaction_count_reg) is None:
-            return
+            return False
 
         write_steps = (
             ("set VTRX+ I2C address", LpgbtRegisterMapV1.I2CM1ADDRESS.address, 0x50),
@@ -908,14 +1077,15 @@ class tab_lpgbt(object):
         )
         for step, reg_addr, value in write_steps:
             if not checked_write(step, reg_addr, value):
-                return
+                return False
 
         if checked_read("read final I2CM1 transaction count", transaction_count_reg) is None:
-            return
+            return False
         print(
             "CSM%s slave-link %s transaction succeeded."
             % (which_csm, action)
         )
+        return True
 
     def set_ic_enable(self):
         # Target selection is encoded in each lpGBT Ethernet request.
@@ -937,142 +1107,199 @@ class tab_lpgbt(object):
         print("SCA reset sent")
 
     def fpga_global_reset(self):
-        fpga_config(self.eth, 5, [1])
-        fpga_config(self.eth, 5, [0])
-        print("Global reset sent")
+        try:
+            with ethernet_exclusive_session(self.eth):
+                fpga_config(self.eth, 5, [1])
+                fpga_config(self.eth, 5, [0])
+                if not self.miniDAQ_reg.load_parameters():
+                    raise RuntimeError('Global reset sent, but minidaq_parameters.ini could not be loaded')
+                self.apply_saved_minidaq_parameters()
+        except Exception as exc:
+            print(f'[ERROR] MiniDAQ global reset restore failed: {exc}')
+            QtWidgets.QMessageBox.warning(None, 'MiniDAQ restore failed', str(exc))
+            return False
+        print("Global reset sent; fixed MiniDAQ parameters restored")
+        return True
 
 
     def print_message(self,str):
         print(str)
 
+    def bind_express_tab(self, express_tab):
+        self._express_tab = express_tab
+
+    def fpga_operation_busy(self):
+        return self.worker_load_CSM_bit is not None or self.worker_read_CSM_idcode is not None
+
+    def _other_fpga_operation_busy(self):
+        express = self._express_tab
+        return express is not None and (
+            express.worker_load_CSM_bit is not None
+            or express.worker_read_CSM_idcode is not None
+        )
+
+    def set_ethernet_device(self, device):
+        self._ethernet_device = str(device or "").strip()
+        self.refresh_ethernet_device_label()
+
+    def current_ethernet_device(self):
+        if self._ethernet_device_callback is not None:
+            try:
+                device = str(self._ethernet_device_callback() or "").strip()
+            except Exception:
+                device = ""
+            if device:
+                self._ethernet_device = device
+        return self._ethernet_device
+
+    def refresh_ethernet_device_label(self):
+        if not hasattr(self, "ethernet_interface_label"):
+            return
+        device = self.current_ethernet_device()
+        text = device
+        if sys.platform == "win32" and device.startswith("\\Device\\"):
+            try:
+                import win_pcap
+                text = win_pcap.describe_device(device)
+            except Exception:
+                pass
+        self.ethernet_interface_label.setText(
+            text if text else "No interface selected"
+        )
+
+    def _set_fpga_status_ready(self, which_csm, ready):
+        if 0 <= which_csm < len(self.fpga_status_component):
+            self.fpga_status_component[which_csm].setStyleSheet(
+                "background-color: cyan;" if ready else ""
+            )
+
+    def update_progress(self, which_csm, value, *, notify=True):
+        if not 0 <= which_csm < len(self._fpga_progress_bars):
+            return
+        value = max(0, min(100, int(value)))
+        self._fpga_progress_bars[which_csm].setValue(value)
+        if notify:
+            self.fpga_progress_listeners.notify(which_csm, value)
+
     def read_fpga_id(self, which_csm=0, _checked=False, on_result=None):
         """Start the read and return True; on_result receives (csm, idcode, configured)."""
-        if (
-            self.worker_load_CSM_bit is not None
-            or self.worker_read_CSM_idcode is not None
-        ):
-            print("An Ethernet SCA/JTAG operation is already running.")
+        if self.fpga_operation_busy() or self._other_fpga_operation_busy():
+            print("An Ethernet CSM programming operation is already running.")
             return False
-
         device = self.current_ethernet_device()
         self.refresh_ethernet_device_label()
         if not device or "ERROR" in device:
-            print(
-                "No valid Ethernet interface is selected in the "
-                "Ethernet Capture tab."
-            )
+            print("No valid Ethernet interface is selected in the Ethernet Capture tab.")
             return False
 
         self._set_fpga_status_ready(which_csm, False)
-        self._set_load_CSM_bit_busy(True)
-        self.pushButton_cancel_CSM_bit.setEnabled(False)
-
-        self.thread_read_CSM_idcode = QThread()
-        self.worker_read_CSM_idcode = Worker_read_CSM_idcode_ethernet(
-            which_csm=which_csm,
-            ethernet_device=device,
-            target_sca=0,
-        )
-        self.worker_read_CSM_idcode.moveToThread(
-            self.thread_read_CSM_idcode
-        )
-        self.thread_read_CSM_idcode.started.connect(
-            self.worker_read_CSM_idcode.run
-        )
-        self.thread_read_CSM_idcode.finished.connect(
-            self.thread_read_CSM_idcode.deleteLater
-        )
-        self.thread_read_CSM_idcode.finished.connect(
-            self._finish_read_CSM_idcode
-        )
-        self.worker_read_CSM_idcode.message_out.connect(self.print_message)
-        self.worker_read_CSM_idcode.idcode_signal.connect(
-            self._on_fpga_idcode_result
-        )
-        self.worker_read_CSM_idcode.finished.connect(
-            self.thread_read_CSM_idcode.quit
-        )
-        self.worker_read_CSM_idcode.finished.connect(
-            self.worker_read_CSM_idcode.deleteLater
-        )
-        if on_result is not None:
-            self.worker_read_CSM_idcode.idcode_signal.connect(on_result)
-        self.thread_read_CSM_idcode.start()
-        return True
+        self.update_progress(which_csm, 0)
+        self._set_load_CSM_bit_busy(True, reading=True)
+        try:
+            thread = QtCore.QThread()
+            worker = Worker_read_CSM_idcode_ethernet(
+                which_csm=which_csm, ethernet_device=device, target_sca=0
+            )
+            self.thread_read_CSM_idcode = thread
+            self.worker_read_CSM_idcode = worker
+            worker.moveToThread(thread)
+            thread.started.connect(worker.run)
+            worker.message_out.connect(self.print_message)
+            worker.idcode_signal.connect(self._on_fpga_idcode_result)
+            if on_result is not None:
+                worker.idcode_signal.connect(on_result)
+            worker.finished.connect(thread.quit)
+            worker.finished.connect(worker.deleteLater)
+            thread.finished.connect(thread.deleteLater)
+            thread.finished.connect(self._finish_read_CSM_idcode)
+            thread.start()
+            return True
+        except Exception as error:
+            self.worker_read_CSM_idcode = None
+            self.thread_read_CSM_idcode = None
+            self._set_load_CSM_bit_busy(False)
+            print(f"CSM{which_csm} Ethernet IDCODE read failed: {error}")
+            return False
 
     def _on_fpga_idcode_result(self, csm, _idcode, configured):
-        configured = bool(configured)
-        self._set_fpga_status_ready(csm, configured)
+        self._set_fpga_status_ready(csm, bool(configured))
+        # IDCODE identifies a configured FPGA; it does not measure transfer progress.
         if not configured:
-            self.progress_bar.setValue(0)
+            update = getattr(self, "update_progress", None)
+            if callable(update):
+                update(csm, 0)
+            else:
+                self.progress_bar.setValue(0)
 
     def _finish_read_CSM_idcode(self):
         self.worker_read_CSM_idcode = None
         self.thread_read_CSM_idcode = None
         self._set_load_CSM_bit_busy(False)
 
-    def _set_load_CSM_bit_busy(self, busy):
+    def _set_load_CSM_bit_busy(self, busy, *, reading=False):
         self.pushButton_load_CSM0_bit_ethernet.setEnabled(not busy)
         self.pushButton_load_CSM1_bit_ethernet.setEnabled(not busy)
         for button in self._fpga_idcode_buttons:
             button.setEnabled(not busy)
-        self.pushButton_cancel_CSM_bit.setEnabled(busy)
+        self.pushButton_cancel_CSM_bit.setEnabled(busy and not reading)
 
-    def update_progress(self, value):
-        self.progress_bar.setValue(value)
-
-    def load_fpga_bit_ethernet(self, which_csm=0, on_programmed=None):
+    def load_fpga_bit_ethernet(self, which_csm=0, _checked=False, on_programmed=None):
         """Start programming and return True; on_programmed receives the CSM on success."""
-        if (
-            self.worker_load_CSM_bit is not None
-            or self.worker_read_CSM_idcode is not None
-        ):
-            print("An Ethernet SCA/JTAG operation is already running.")
+        if self.fpga_operation_busy() or self._other_fpga_operation_busy():
+            print("An Ethernet CSM programming operation is already running.")
             return False
-
         device = self.current_ethernet_device()
         self.refresh_ethernet_device_label()
         if not device or "ERROR" in device:
-            print(
-                "No valid Ethernet interface is selected in the "
-                "Ethernet Capture tab."
-            )
+            print("No valid Ethernet interface is selected in the Ethernet Capture tab.")
+            return False
+        bitstream = self.file_path_box.text().strip()
+        if not bitstream:
+            print("Choose a CSM FPGA bitstream file before programming.")
             return False
 
+        self._fpga_active_csm = which_csm
+        self._fpga_programming_succeeded = False
+        self._set_fpga_status_ready(which_csm, False)
+        self.update_progress(which_csm, 0)
         self._set_load_CSM_bit_busy(True)
-        self.progress_bar.setValue(0)
-        self.thread_load_CSM_bit = QThread()
-        self.worker_load_CSM_bit = Worker_load_CSM_bit_ethernet(
-            which_csm=which_csm,
-            file_name=self.file_path_box.text(),
-            ethernet_device=device,
-            target_sca=0,
-        )
-        self.worker_load_CSM_bit.moveToThread(self.thread_load_CSM_bit)
-        self.thread_load_CSM_bit.started.connect(
-            self.worker_load_CSM_bit.run
-        )
-        self.thread_load_CSM_bit.finished.connect(
-            self.thread_load_CSM_bit.deleteLater
-        )
-        self.thread_load_CSM_bit.finished.connect(
-            self._finish_load_CSM_bit
-        )
-        self.worker_load_CSM_bit.message_out.connect(self.print_message)
-        self.worker_load_CSM_bit.progress_signal.connect(self.update_progress)
-        self.worker_load_CSM_bit.programmed_signal.connect(
-            lambda csm: self._set_fpga_status_ready(csm, True)
-        )
-        self.worker_load_CSM_bit.finished.connect(
-            self.thread_load_CSM_bit.quit
-        )
-        self.worker_load_CSM_bit.finished.connect(
-            self.worker_load_CSM_bit.deleteLater
-        )
-        if on_programmed is not None:
-            self.worker_load_CSM_bit.programmed_signal.connect(on_programmed)
-        self.thread_load_CSM_bit.start()
-        return True
+        try:
+            thread = QtCore.QThread()
+            worker = Worker_load_CSM_bit_ethernet(
+                which_csm=which_csm,
+                file_name=bitstream,
+                ethernet_device=device,
+                target_sca=0,
+            )
+            self.thread_load_CSM_bit = thread
+            self.worker_load_CSM_bit = worker
+            worker.moveToThread(thread)
+            thread.started.connect(worker.run)
+            worker.message_out.connect(self.print_message)
+            worker.progress_signal.connect(
+                lambda value, csm=which_csm: self.update_progress(csm, value)
+            )
+            worker.programmed_signal.connect(self._on_fpga_programmed)
+            if on_programmed is not None:
+                worker.programmed_signal.connect(on_programmed)
+            worker.finished.connect(thread.quit)
+            worker.finished.connect(worker.deleteLater)
+            thread.finished.connect(thread.deleteLater)
+            thread.finished.connect(self._finish_load_CSM_bit)
+            thread.start()
+            return True
+        except Exception as error:
+            self.worker_load_CSM_bit = None
+            self.thread_load_CSM_bit = None
+            self._fpga_active_csm = None
+            self._set_load_CSM_bit_busy(False)
+            print(f"CSM{which_csm} Ethernet bitstream load failed: {error}")
+            return False
+
+    def _on_fpga_programmed(self, which_csm):
+        self._fpga_programming_succeeded = True
+        self._set_fpga_status_ready(which_csm, True)
+        self.update_progress(which_csm, 100)
 
     def cancel_load_CSM_bit(self):
         if self.worker_load_CSM_bit is None:
@@ -1082,9 +1309,21 @@ class tab_lpgbt(object):
         print("Cancel requested for CSM bit load.")
 
     def _finish_load_CSM_bit(self):
+        if not self._fpga_programming_succeeded and self._fpga_active_csm is not None:
+            self.update_progress(self._fpga_active_csm, 0)
+            self._set_fpga_status_ready(self._fpga_active_csm, False)
         self.worker_load_CSM_bit = None
         self.thread_load_CSM_bit = None
+        self._fpga_active_csm = None
         self._set_load_CSM_bit_busy(False)
+
+    def open_file_dialog(self):
+        file_path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            None, "Select a CSM FPGA bitstream", self.file_path_box.text() or self.default_file,
+            "Bitstream Files (*.bit);;All Files (*)",
+        )
+        if file_path:
+            self.file_path_box.setText(file_path)
 
     def miniDAQ_setup_dialog(self):
         # Create and show the TDC configuration popup window
@@ -1108,16 +1347,3 @@ class tab_lpgbt(object):
         value = 1 if state == Qt.Checked else 0
         print(f"{name} changed to {value}")
         fpga_config(self.eth, index, [value])
-
-    def open_file_dialog(self):
-        options = QtWidgets.QFileDialog.Options()
-        file_path, _ = QtWidgets.QFileDialog.getOpenFileName(
-            None,
-            "Select a File",
-            self.default_file,  # Start with default file
-            "Bitstream Files (*.bit);;All Files (*)",  # Filter to show only .bit files
-            options=options
-        )
-
-        if file_path:  # If a file was selected
-            self.file_path_box.setText(file_path)

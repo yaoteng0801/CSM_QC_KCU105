@@ -228,6 +228,7 @@ class Backend(QtCore.QObject):
             (self._fit_max_tdcs, self._fit_max_channels, self._fit_tdc_bins),
             dtype=np.uint32,
         )
+        self._allocate_all_tdc_hists()
         self._fit_resid_bins = 400
         self._fit_resid_min_mm = -5.0
         self._fit_resid_max_mm = 5.0
@@ -318,6 +319,7 @@ class Backend(QtCore.QObject):
         self._fit_tdc_ch_hist = np.zeros(
             (self._fit_max_tdcs, self._fit_max_channels, self._fit_tdc_bins), dtype=np.uint32,
         )
+        self._allocate_all_tdc_hists()
 
         if rt is None:
             self._trackfit = None
@@ -368,6 +370,7 @@ class Backend(QtCore.QObject):
             self._fit_tdc_tmax_ns = self._fit_tdc_tmin_ns + self._fit_tdc_bins * self._fit_tdc_binw_ns
             self._fit_tdc_hist = np.zeros((self._fit_max_tdcs, self._fit_tdc_bins), dtype=np.uint32)
             self._fit_tdc_ch_hist = np.zeros((self._fit_max_tdcs, self._fit_max_channels, self._fit_tdc_bins), dtype=np.uint32)
+            self._allocate_all_tdc_hists()
         self._rt_calibration_snapshot = {str(cid): None if model is None else {
             "file": model.file_path, "nrt": model.nrt,
             "time_ranges_ns": model.time_ranges.tolist(),
@@ -376,11 +379,28 @@ class Backend(QtCore.QObject):
         self._rt_source_tables = [path for model in active
                                   for path in [model.file_path, *model.source_tables]]
 
+    def _allocate_all_tdc_hists(self) -> None:
+        # Both selections use identical bins. Count entries separately so
+        # underflow/overflow hits are included in the all-hit entry total.
+        self._all_tdc_tmin_ns = self._fit_tdc_tmin_ns
+        self._all_tdc_bins = self._fit_tdc_bins
+        self._all_tdc_tmax_ns = self._fit_tdc_tmax_ns
+        self._all_tdc_hist = np.zeros((self._fit_max_tdcs, self._all_tdc_bins), dtype=np.uint32)
+        self._all_tdc_ch_hist = np.zeros(
+            (self._fit_max_tdcs, self._fit_max_channels, self._all_tdc_bins), dtype=np.uint32,
+        )
+        self._all_tdc_entries = np.zeros(self._fit_max_tdcs, dtype=np.uint64)
+        self._all_tdc_ch_entries = np.zeros((self._fit_max_tdcs, self._fit_max_channels), dtype=np.uint64)
+
     def _reset_fit_hists(self) -> None:
         self._fit_adc_hist.fill(0)
         self._fit_adc_ch_hist.fill(0)
         self._fit_tdc_hist.fill(0)
         self._fit_tdc_ch_hist.fill(0)
+        self._all_tdc_hist.fill(0)
+        self._all_tdc_ch_hist.fill(0)
+        self._all_tdc_entries.fill(0)
+        self._all_tdc_ch_entries.fill(0)
         self._fit_resid_hist.fill(0)
         self._fit_resid_hist_by_chamber.clear()
         self._fit_evt_total = 0
@@ -1225,6 +1245,7 @@ class Backend(QtCore.QObject):
                 f.write(f"hit_rate_duration_source: {self._hit_rate_duration_source}\n")
 
                 f.write("\n[capture_or_replay]\n")
+                f.write(f"high_voltage: {self._safe_value(self._run_context.get('high_voltage', ''))}\n")
                 f.write(f"mode: {self._safe_value(self._run_context.get('mode', ''))}\n")
                 f.write(f"ethernet_device: {self._safe_value(self._run_context.get('ethernet_device', ''))}\n")
                 f.write(f"bpf_filter: {self._safe_value(self._run_context.get('bpf_filter', ''))}\n")
@@ -1324,6 +1345,8 @@ class Backend(QtCore.QObject):
         min_event_hits: int = 0,
         save_isolated_hits: bool = True,
         tube_filters=None,
+        trailer_limit_enabled: bool = False,
+        trailer_limit_count: Optional[int] = None,
     ):
         """
         Start capture + decode.
@@ -1350,6 +1373,10 @@ class Backend(QtCore.QObject):
         else:
             self._current_out_path = out_path
         self._run_context["save_isolated_hits"] = bool(save_isolated_hits)
+        self._run_context["trailer_limit_enabled"] = bool(trailer_limit_enabled)
+        self._run_context["trailer_limit_count"] = (
+            int(trailer_limit_count or 0) if trailer_limit_enabled else 0
+        )
         if isolation_map_path:
             self._run_context["isolated_hit_neighbor_file"] = isolation_map_path
             self._run_context["post_isolation_tube_filters"] = [cfg.pack() for cfg in tube_filters]
@@ -1397,7 +1424,7 @@ class Backend(QtCore.QObject):
             decode_error_stop_threshold=int(self.decode_error_stop_threshold),
             acquisition_mode=int(self.acquisition_mode),
             noise_test_mode=int(self.noise_test_mode),
-            retain_all_native_events=bool(self._trackfit_enabled and self._trackfit is not None),
+            retain_all_native_events=bool(self._trackfit_enabled),
             snapshot_fields=self._live_snapshot_fields,
         )
         self._dec_thread.analysis_1hz.connect(self._on_decode_1hz)
@@ -1413,6 +1440,8 @@ class Backend(QtCore.QObject):
             out_path=out_path,
             analysis_q=self._analysis_q,
             isolation_map_path=isolation_map_path,
+            trailer_limit_enabled=trailer_limit_enabled,
+            trailer_limit_count=trailer_limit_count,
         )
         self._cap_thread.message.connect(self.message)
         self._cap_thread.stats.connect(self._on_source_stats)
@@ -1499,7 +1528,7 @@ class Backend(QtCore.QObject):
             decode_error_stop_threshold=int(self.decode_error_stop_threshold),
             acquisition_mode=int(self.acquisition_mode),
             noise_test_mode=int(self.noise_test_mode),
-            retain_all_native_events=bool(self._trackfit_enabled and self._trackfit is not None),
+            retain_all_native_events=bool(self._trackfit_enabled),
             snapshot_fields=self._live_snapshot_fields,
         )
         self._dec_thread.analysis_1hz.connect(self._on_decode_1hz)
@@ -1550,12 +1579,48 @@ class Backend(QtCore.QObject):
         )
         self.stats.emit(int(total_packets), int(lost_total), int(total_bytes), str(filename or ""))
 
+    def _fill_all_event_tdc(self, hits, time_window, fit) -> None:
+        """Fill all hits using fit T0, or the earliest unwrapped raw hit."""
+        if not hits:
+            return
+        corrected = getattr(time_window, "t_corr_ns", None)
+        times = None
+        if fit is not None and fit.ok and corrected is not None:
+            corrected = np.asarray(corrected, dtype=np.float64)
+            t0 = float(fit.values.get("t0_ns", np.nan))
+            if corrected.shape == (len(hits),) and np.isfinite(t0):
+                times = corrected - t0
+        if times is None:
+            first = int(hits[0].ledge) & (TimeSlewASD2.LEDGE_ROLLOVER - 1)
+            unwrapped = np.asarray([
+                self._quality._rollover_diff(
+                    int(hit.ledge) & (TimeSlewASD2.LEDGE_ROLLOVER - 1), first
+                ) for hit in hits
+            ], dtype=np.float64) * TimeSlewASD2.LEDGE_LSB_NS
+            times = unwrapped - np.min(unwrapped)
+            times -= np.asarray([self._slew.corr_ns(hit.width) for hit in hits])
+
+        for hit, time_ns in zip(hits, times):
+            if not np.isfinite(time_ns):
+                continue
+            tdc, ch = int(hit.tdcid), int(hit.ch)
+            if not 0 <= tdc < self._fit_max_tdcs:
+                continue
+            self._all_tdc_entries[tdc] += 1
+            if 0 <= ch < self._fit_max_channels:
+                self._all_tdc_ch_entries[tdc, ch] += 1
+            index = int(np.floor((time_ns - self._all_tdc_tmin_ns) / self._fit_tdc_binw_ns))
+            if 0 <= index < self._all_tdc_bins:
+                self._all_tdc_hist[tdc, index] += 1
+                if 0 <= ch < self._fit_max_channels:
+                    self._all_tdc_ch_hist[tdc, ch, index] += 1
+
     @QtCore.pyqtSlot(object)
     def _on_decoded_event(self, ev: Any):
         """
-        Fill triggerless drift-time spectra using each chamber-event's fitted T0.
+        Accumulate both fitted-hit and all-hit triggerless timing spectra.
         """
-        if ev is None or not self._trackfit_enabled or self._trackfit is None:
+        if ev is None or not self._trackfit_enabled:
             return
 
         self._fit_evt_total += 1
@@ -1564,7 +1629,7 @@ class Backend(QtCore.QObject):
             time_by, valid_by = self._compute_quality_by_chamber(ev)
             fit_by = self._fit_results_by_chamber(ev)
         except Exception:
-            return
+            time_by, valid_by, fit_by = {}, {}, {}
 
         chambers = getattr(ev, "chambers", None)
         if not isinstance(chambers, dict):
@@ -1580,14 +1645,15 @@ class Backend(QtCore.QObject):
 
         for cid_raw, block in chambers.items():
             cid = int(cid_raw)
-            if not bool(valid_by.get(cid, False)):
-                continue
-
             hits = getattr(block, "hits", ())
             if not hits:
                 continue
 
             tw = time_by.get(cid)
+            fit = fit_by.get(cid)
+            self._fill_all_event_tdc(hits, tw, fit)
+            if not bool(valid_by.get(cid, False)):
+                continue
             if tw is None:
                 continue
 
@@ -1603,7 +1669,6 @@ class Backend(QtCore.QObject):
             if t_corr_arr.shape[0] != len(hits) or keep_arr.shape[0] != len(hits):
                 continue
 
-            fit = fit_by.get(cid)
             if fit is None or not fit.ok:
                 continue
 
@@ -1729,6 +1794,14 @@ class Backend(QtCore.QObject):
             tdc_ch_hist=tdc_ch_hist,
             tdc_bins=tdc_bins,
             ch_tdc_bins=ch_tdc_bins,
+            all_tdc_hist=self._all_tdc_hist,
+            all_tdc_ch_hist=self._all_tdc_ch_hist,
+            all_tdc_entries=self._all_tdc_entries,
+            all_tdc_ch_entries=self._all_tdc_ch_entries,
+            all_tdc_bins=int(self._all_tdc_bins),
+            all_tdc_time_min_ns=float(self._all_tdc_tmin_ns),
+            all_tdc_time_max_ns=float(self._all_tdc_tmax_ns),
+            all_tdc_time_label="Drift time (fit T0 / earliest hit)",
 
             # Residual spectra from fit result (per TDC)
             fit_residual_hist=self._fit_resid_hist,
@@ -1751,6 +1824,7 @@ class Backend(QtCore.QObject):
             triggers=int(getattr(snap, "triggers", 0)),
             hits_total=int(getattr(snap, "hits_total", 0)),
             valid_events=int(getattr(snap, "valid_events", 0)),
+            non_empty_events=int(getattr(snap, "non_empty_events", 0)),
             raw_hit_ch_count=getattr(snap, "raw_hit_ch_count", None),
             event_hit_count_hist=getattr(snap, "event_hit_count_hist", None),
             overflow_cnt=getattr(snap, "overflow_cnt", None),

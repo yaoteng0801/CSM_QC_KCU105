@@ -245,6 +245,7 @@ class NativeDecoder {
         out["triggers"] = triggers_;
         out["hits_total"] = hits_total_;
         out["valid_events"] = valid_events_;
+        out["non_empty_events"] = non_empty_events_;
         out["decode_error_total"] = decode_error_total_;
         out["err_event_id"] = err_event_id_;
         out["err_hit_count"] = err_hit_count_;
@@ -536,6 +537,9 @@ class NativeDecoder {
         event.hits = current_hits_;
         events.push_back(std::move(event));
         ++valid_events_;
+        if (hit_count > 0) {
+            ++non_empty_events_;
+        }
         reset_event();
     }
 
@@ -951,6 +955,7 @@ class NativeDecoder {
     std::uint64_t triggers_ = 0;
     std::uint64_t hits_total_ = 0;
     std::uint64_t valid_events_ = 0;
+    std::uint64_t non_empty_events_ = 0;
     std::uint64_t decode_error_total_ = 0;
     std::uint64_t err_event_id_ = 0;
     std::uint64_t err_hit_count_ = 0;

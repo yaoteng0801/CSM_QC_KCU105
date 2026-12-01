@@ -26,6 +26,7 @@ from triggerless_filters import TubeFilterSettings
 from tube_filter_widget import TubeFilterWidget
 from fpga_diagnostics_widget import DiagnosticWidget, SnapshotWorker
 from fpga_diagnostics import DiagnosticContinuityError
+from csv_filename_utils import chamber_filename_prefix
 from external_trigger import DEFAULT_EDITOR_CONFIG, UnsupportedTriggerFirmwareError
 from external_trigger_widget import ExternalTriggerWidget
 from acquisition_settings import MODE_FIELDS, TIMING, MATCHING, GENERATOR, PULSE_FIELDS
@@ -67,6 +68,8 @@ class FourDigitSpinBox(QtWidgets.QSpinBox):
 
 
 class tab_capture(QtCore.QObject):
+    high_voltage_changed = QtCore.pyqtSignal(str)
+
     def __init__(
         self,
         parent_widget,
@@ -126,6 +129,13 @@ class tab_capture(QtCore.QObject):
         self._minidaq_registers = None
         self._hardware_run_active = False
         self._applied_run_profile = RUN_PROFILE_TRIGGERED_EXTERNAL
+        self.high_voltage_log = "OFF"
+        self._test_chamber_1_callback = None
+        self._test_chamber_2_callback = None
+        self._combined_monitor = None
+        self._capture_monitor_worker = None
+        self._status_record_preference = True
+        self._noise_scan_status_record_disabled = False
 
         settings_path = os.path.join(os.getcwd(), SETTINGS_FILE)
         self.settings = QtCore.QSettings(settings_path, QtCore.QSettings.IniFormat)
@@ -151,6 +161,7 @@ class tab_capture(QtCore.QObject):
                 self.backend.run_finished.connect(self._on_run_finished)
             if hasattr(self.backend, "run_stopping"):
                 self.backend.run_stopping.connect(self._stop_daq_hardware)
+                self.backend.run_stopping.connect(self._stop_capture_monitor)
 
     # ------------------------------------------------------------------
 
@@ -456,15 +467,82 @@ class tab_capture(QtCore.QObject):
 
         # ---------------- online capture controls ----------------
         controls_group = QtWidgets.QGroupBox("Capture Controls")
-        controls = QtWidgets.QHBoxLayout(controls_group)
+        controls_layout = QtWidgets.QVBoxLayout(controls_group)
+        controls_layout.setSpacing(12)
+        options_row = QtWidgets.QHBoxLayout()
+        options_row.setSpacing(6)
+        controls_layout.addLayout(options_row)
+        self.limit_event_no = QtWidgets.QCheckBox("Maximum trailers to capture:")
+        self.limit_event_no.setChecked(True)
+        self.limit_event_no.setToolTip(
+            "Stop capture after this many event trailer words have been saved."
+        )
+        self.limit_event_no.toggled.connect(self._on_event_limit_toggled)
+        self.limit_event_no.toggled.connect(self._save_settings)
+        options_row.addWidget(self.limit_event_no)
+        self.spin_event_limit = QtWidgets.QSpinBox()
+        self.spin_event_limit.setRange(1, 2147483647)
+        self.spin_event_limit.setValue(10000000)
+        self.spin_event_limit.setGroupSeparatorShown(True)
+        self.spin_event_limit.setMinimumWidth(120)
+        self.spin_event_limit.valueChanged.connect(self._save_settings)
+        options_row.addWidget(self.spin_event_limit)
+        self.check_status_record = QtWidgets.QCheckBox("CSM && Mezz status record")
+        self.check_status_record.setChecked(True)
+        self.check_status_record.setToolTip(
+            "Start the Combined Monitor in this capture's run folder. "
+            "Select the CSM and mezzanine targets on the Combined Monitor page first."
+        )
+        self.check_status_record.toggled.connect(self._on_status_record_toggled)
+        self.check_status_record.toggled.connect(self._save_settings)
+        options_row.addWidget(self.check_status_record)
+        options_row.addWidget(QtWidgets.QLabel("Interval"))
+        self.spin_status_record_interval = QtWidgets.QSpinBox()
+        self.spin_status_record_interval.setRange(0, 86400)
+        self.spin_status_record_interval.setValue(30)
+        self.spin_status_record_interval.setSuffix(" s")
+        self.spin_status_record_interval.setToolTip(
+            "Seconds between combined monitor scans; the first scan starts immediately."
+        )
+        self.spin_status_record_interval.valueChanged.connect(self._save_settings)
+        options_row.addWidget(self.spin_status_record_interval)
+        options_row.addStretch(1)
+        action_row = QtWidgets.QHBoxLayout()
+        action_row.setSpacing(20)
+        controls_layout.addLayout(action_row)
+        self.high_v = QtWidgets.QPushButton("High Voltage OFF")
+        self.high_v.setCheckable(True)
+        self.high_v.setStyleSheet("background-color: lightcoral;")
+        self.high_v.setToolTip(
+            "Record the chamber high-voltage state in the run configuration and summary"
+        )
+        self.high_v.toggled.connect(self.high_voltage_toggled)
+        action_row.addWidget(self.high_v)
+        action_row.addSpacing(12)
+        self.lab_internal_trigger_status = QtWidgets.QLabel("Internal Trigger OFF")
+        self.lab_internal_trigger_status.setAlignment(QtCore.Qt.AlignCenter)
+        self.lab_internal_trigger_status.setMinimumHeight(30)
+        self.lab_internal_trigger_status.setToolTip(
+            "Indicates the selected capture mode; internal trigger is on only in Triggered_internal"
+        )
+        action_row.addWidget(self.lab_internal_trigger_status)
+        action_row.addStretch(1)
+        self._update_internal_trigger_status()
+        capture_row = QtWidgets.QHBoxLayout()
+        capture_row.setSpacing(6)
+        controls_layout.addLayout(capture_row)
         self.btn_start = QtWidgets.QPushButton("Start capture")
         self.btn_start.clicked.connect(self.start)
-        controls.addWidget(self.btn_start, 1)
+        capture_row.addWidget(self.btn_start, 1)
         self.btn_stop = QtWidgets.QPushButton("Stop capture")
         self.btn_stop.setEnabled(False)
         self.btn_stop.clicked.connect(self.stop)
-        controls.addWidget(self.btn_stop, 1)
-        layout.insertWidget(0, controls_group)
+        capture_row.addWidget(self.btn_stop, 1)
+        self.lab_status_csv = QtWidgets.QLabel("")
+        self.lab_status_csv.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+        self.lab_status_csv.setWordWrap(True)
+        self.lab_status_csv.hide()
+        controls_layout.addWidget(self.lab_status_csv)
 
         # ---------------- offline DAT processing ----------------
         offline_group = QtWidgets.QGroupBox("Offline DAT Processing")
@@ -497,14 +575,35 @@ class tab_capture(QtCore.QObject):
         noise_layout.setContentsMargins(6, 6, 6, 6)
         noise_layout.setSpacing(4)
         self.noise_scan.add_button_row(noise_layout)
-        left_column.addWidget(noise_group)
-        left_column.addWidget(self.sma_outputs_group)
-        self._build_live_status_ui(left_column)
+        self.btn_noise_scan.setMinimumSize(110, 48)
+        self.btn_noise_result.setMinimumSize(110, 48)
+
+        # The SMA controls sit outside Online Capture Setup. Arrange them as
+        # in the kwok Capture tab without changing the setup panel above.
+        old_sma_layout = self.sma_outputs_group.layout()
+        for checkbox in self.sma_output_checks:
+            old_sma_layout.removeWidget(checkbox)
+        layout_holder = QtWidgets.QWidget()
+        layout_holder.setLayout(old_sma_layout)
+        sma_layout = QtWidgets.QGridLayout(self.sma_outputs_group)
+        for bit, checkbox in enumerate(self.sma_output_checks):
+            sma_layout.addWidget(checkbox, bit // 2, bit % 2)
+
+        auxiliary_groups = (noise_group, self.sma_outputs_group)
+        row_height = max([100] + [group.sizeHint().height() for group in auxiliary_groups])
+        for group in auxiliary_groups:
+            group.setMinimumHeight(row_height)
+        auxiliary_row = QtWidgets.QHBoxLayout()
+        auxiliary_row.setSpacing(6)
+        auxiliary_row.addWidget(noise_group, 1, QtCore.Qt.AlignTop)
+        auxiliary_row.addWidget(self.sma_outputs_group, 1, QtCore.Qt.AlignTop)
+        left_column.addLayout(auxiliary_row)
+        left_column.addWidget(controls_group)
         left_column.addStretch(1)
 
+        self._build_live_status_ui(layout)
         status_layout = layout
         if self._status_parent_widget is not None:
-            layout.addStretch(1)
             status_layout = QtWidgets.QVBoxLayout(self._status_parent_widget)
             status_layout.setSpacing(10)
         self.fpga_diagnostics = DiagnosticWidget(status_layout.parentWidget())
@@ -516,6 +615,38 @@ class tab_capture(QtCore.QObject):
         self.live_status_group = live_group = QtWidgets.QGroupBox("Live Status")
         live_layout = QtWidgets.QVBoxLayout(live_group)
 
+        run_context = QtWidgets.QHBoxLayout()
+        run_context.setSpacing(8)
+        run_label = QtWidgets.QLabel("Current run #:")
+        run_label.setStyleSheet("color: red; font-weight: bold; font-size: 20px;")
+        run_context.addWidget(run_label)
+        self.lab_current_run = QtWidgets.QLabel("-")
+        self.lab_current_run.setStyleSheet(
+            "color: red; font-weight: bold; font-size: 20px;"
+        )
+        run_context.addWidget(self.lab_current_run)
+        run_context.addSpacing(16)
+        run_context.addWidget(QtWidgets.QLabel("Chamber 1 (CSM0):"))
+        self.lab_test_chamber_1 = QtWidgets.QLabel("-")
+        self.lab_test_chamber_1.setTextInteractionFlags(
+            QtCore.Qt.TextSelectableByMouse
+        )
+        run_context.addWidget(self.lab_test_chamber_1)
+        run_context.addSpacing(12)
+        run_context.addWidget(QtWidgets.QLabel("Chamber 2 (CSM1):"))
+        self.lab_test_chamber_2 = QtWidgets.QLabel("-")
+        self.lab_test_chamber_2.setTextInteractionFlags(
+            QtCore.Qt.TextSelectableByMouse
+        )
+        run_context.addWidget(self.lab_test_chamber_2)
+        run_context.addSpacing(12)
+        run_context.addStretch(1)
+        live_layout.addLayout(run_context)
+
+        status_groups = QtWidgets.QHBoxLayout()
+        status_groups.setSpacing(6)
+        live_layout.addLayout(status_groups)
+
         capture_status_group = QtWidgets.QGroupBox("Capture and Throughput")
         stats = QtWidgets.QGridLayout()
         stats.setHorizontalSpacing(12)
@@ -526,6 +657,10 @@ class tab_capture(QtCore.QObject):
         self.lab_bytes = QtWidgets.QLabel("0")
         self.lab_file = QtWidgets.QLabel("-")
         self.lab_file.setWordWrap(True)
+        self.lab_folder = QtWidgets.QLineEdit()
+        self.lab_folder.setReadOnly(True)
+        self.lab_folder.setPlaceholderText("-")
+        self.lab_folder.setToolTip("Capture save folder; select and copy this path.")
         self.lab_capture_rate = QtWidgets.QLabel("0.00 MB/s | 0 packets/s")
         self.lab_decode_rate = QtWidgets.QLabel("0.00 MB/s | 0 words/s")
         self.lab_queue_backlog = QtWidgets.QLabel("0 / 0 chunks")
@@ -543,24 +678,27 @@ class tab_capture(QtCore.QObject):
         stats.addWidget(self.lab_bytes, 2, 1)
         stats.addWidget(QtWidgets.QLabel("Current file:"), 3, 0)
         stats.addWidget(self.lab_file, 3, 1)
-        stats.addWidget(QtWidgets.QLabel("Capture rate:"), 6, 0)
-        stats.addWidget(self.lab_capture_rate, 6, 1)
-        stats.addWidget(QtWidgets.QLabel("Decode rate:"), 7, 0)
-        stats.addWidget(self.lab_decode_rate, 7, 1)
-        stats.addWidget(QtWidgets.QLabel("Analysis queue:"), 8, 0)
-        stats.addWidget(self.lab_queue_backlog, 8, 1)
-        stats.addWidget(QtWidgets.QLabel("Isolated hits removed:"), 4, 0)
-        stats.addWidget(self.lab_isolated_dropped, 4, 1)
-        stats.addWidget(QtWidgets.QLabel("Events filtered:"), 9, 0)
-        stats.addWidget(self.lab_filtered_events, 9, 1)
+        stats.addWidget(QtWidgets.QLabel("Save folder:"), 4, 0)
+        stats.addWidget(self.lab_folder, 4, 1)
+        stats.addWidget(QtWidgets.QLabel("Capture rate:"), 0, 2)
+        stats.addWidget(self.lab_capture_rate, 0, 3)
+        stats.addWidget(QtWidgets.QLabel("Decode rate:"), 1, 2)
+        stats.addWidget(self.lab_decode_rate, 1, 3)
+        stats.addWidget(QtWidgets.QLabel("Analysis queue:"), 2, 2)
+        stats.addWidget(self.lab_queue_backlog, 2, 3)
+        stats.addWidget(QtWidgets.QLabel("Isolated hits removed:"), 5, 0)
+        stats.addWidget(self.lab_isolated_dropped, 5, 1)
+        stats.addWidget(QtWidgets.QLabel("Events filtered:"), 3, 2)
+        stats.addWidget(self.lab_filtered_events, 3, 3)
         preserved_label = QtWidgets.QLabel("Damaged/incomplete events kept:")
         preserved_label.setToolTip("Events saved unchanged because filtering could not safely classify all hits.")
-        stats.addWidget(preserved_label, 10, 0)
-        stats.addWidget(self.lab_preserved_events, 10, 1)
-        stats.addWidget(QtWidgets.QLabel("Events rejected after isolation:"), 5, 0)
-        stats.addWidget(self.lab_filter_rejected_events, 5, 1)
+        stats.addWidget(preserved_label, 7, 0)
+        stats.addWidget(self.lab_preserved_events, 7, 1)
+        stats.addWidget(QtWidgets.QLabel("Events rejected after isolation:"), 6, 0)
+        stats.addWidget(self.lab_filter_rejected_events, 6, 1)
         stats.setColumnStretch(1, 1)
-        live_layout.addWidget(capture_status_group, 2)
+        stats.setColumnStretch(3, 1)
+        status_groups.addWidget(capture_status_group, 2)
 
         decoder_status_group = QtWidgets.QGroupBox("Decoder")
         dec = QtWidgets.QGridLayout()
@@ -571,6 +709,7 @@ class tab_capture(QtCore.QObject):
         self.lab_trg = QtWidgets.QLabel("0")
         self.lab_hit = QtWidgets.QLabel("0")
         self.lab_evbuf = QtWidgets.QLabel("0")
+        self.lab_nonempty = QtWidgets.QLabel("0")
 
         self.lab_err_eid = QtWidgets.QLabel("0")
         self.lab_err_hit = QtWidgets.QLabel("0")
@@ -585,6 +724,7 @@ class tab_capture(QtCore.QObject):
         counts_form.addRow("Hits:", self.lab_hit)
         counts_form.addRow("Triggers:", self.lab_trg)
         counts_form.addRow("Events buffered:", self.lab_evbuf)
+        counts_form.addRow("Non-empty events:", self.lab_nonempty)
 
         errors_form = QtWidgets.QFormLayout()
         errors_form.addRow("Err: event_id mismatch:", self.lab_err_eid)
@@ -598,13 +738,17 @@ class tab_capture(QtCore.QObject):
 
         dec.addWidget(QtWidgets.QLabel("<b>Counts</b>"), 0, 0)
         dec.addWidget(QtWidgets.QLabel("<b>Err / Mismatch</b>"), 0, 1)
-        dec.addWidget(QtWidgets.QLabel("<b>Aborts</b>"), 2, 0)
+        dec.addWidget(QtWidgets.QLabel("<b>Aborts</b>"), 0, 2)
         dec.addLayout(counts_form, 1, 0)
         dec.addLayout(errors_form, 1, 1)
-        dec.addLayout(aborts_form, 3, 0, 1, 2)
+        dec.addLayout(aborts_form, 1, 2)
         dec.setColumnStretch(0, 1)
         dec.setColumnStretch(1, 1)
-        live_layout.addWidget(decoder_status_group, 3)
+        dec.setColumnStretch(2, 2)
+        status_groups.addWidget(decoder_status_group, 3)
+
+        self._update_current_run_label(self.spin_run.value())
+        self.refresh_testing_chamber_display()
 
         layout.addWidget(live_group)
 
@@ -688,6 +832,32 @@ class tab_capture(QtCore.QObject):
         )
         self.spin_event_buffer_min_hits.blockSignals(False)
 
+        trailer_limit_enabled = self.settings.value(
+            "run/trailer_limit_enabled", True, type=bool
+        )
+        trailer_limit_count = self.settings.value(
+            "run/trailer_limit_count", 10000000, type=int
+        )
+        self.limit_event_no.blockSignals(True)
+        self.limit_event_no.setChecked(bool(trailer_limit_enabled))
+        self.limit_event_no.blockSignals(False)
+        self.spin_event_limit.blockSignals(True)
+        self.spin_event_limit.setValue(max(1, int(trailer_limit_count)))
+        self.spin_event_limit.blockSignals(False)
+        self._on_event_limit_toggled(bool(trailer_limit_enabled))
+        self._status_record_preference = self.settings.value(
+            "run/status_record_enabled", True, type=bool
+        )
+        self.check_status_record.blockSignals(True)
+        self.check_status_record.setChecked(self._status_record_preference)
+        self.check_status_record.blockSignals(False)
+        self.spin_status_record_interval.blockSignals(True)
+        self.spin_status_record_interval.setValue(
+            self.settings.value("run/status_record_interval_s", 30, type=int)
+        )
+        self.spin_status_record_interval.blockSignals(False)
+        self._on_status_record_toggled(self.check_status_record.isChecked())
+
         window_cycles = self.settings.value(
             "run/triggerless_window_cycles",
             20,
@@ -725,6 +895,9 @@ class tab_capture(QtCore.QObject):
         self.spin_run.setValue(int(next_run))
         self.noise_scan.load_settings()
         self._load_trigger_settings()
+
+        hv_status = str(self.settings.value("run/hv_status", "OFF", type=str) or "OFF").strip().upper()
+        self._set_high_voltage_state(hv_status == "ON", save=False, notify=False)
 
     def _save_external_trigger_settings(self, editor):
         state = editor.settings_state()
@@ -819,10 +992,18 @@ class tab_capture(QtCore.QObject):
         )
         for chamber, cfg in enumerate(self.triggerless_filter_settings()):
             self.settings.setValue(f"run/tube_filters_chamber{chamber}", str(cfg.pack()))
+        self.settings.setValue("run/hv_status", self.high_voltage_state())
+        trailer_limit_enabled, trailer_limit_count = self._trailer_capture_limit_config()
+        self.settings.setValue("run/trailer_limit_enabled", trailer_limit_enabled)
+        self.settings.setValue("run/trailer_limit_count", trailer_limit_count)
+        self.settings.setValue("run/status_record_enabled", self._status_record_preference)
+        self.settings.setValue("run/status_record_interval_s", self.spin_status_record_interval.value())
         self.settings.sync()
 
     def _on_run_changed(self, _val: int):
         self._save_settings()
+
+        self._update_current_run_label(_val)
 
     @staticmethod
     def _parse_plot_save_labels(raw):
@@ -1078,6 +1259,9 @@ class tab_capture(QtCore.QObject):
         for checkbox in self.sma_output_checks:
             checkbox.setEnabled(callable(self._set_sma_output_callback))
 
+        self._sync_status_record_mode()
+        self._update_internal_trigger_status()
+
     def _on_trigger_deadtime_changed(self, value):
         if callable(self._set_acquisition_register_callback):
             self._write_acquisition_register("trigger_deadtime", value)
@@ -1154,6 +1338,8 @@ class tab_capture(QtCore.QObject):
             self._refresh_sma_output_checks()
 
     def _on_minidaq_register_changed(self, name, _value):
+        if name in ("en_int_trigger", "enable_hit"):
+            self._update_internal_trigger_status()
         if name in PERSISTENT_TRIGGER_REGISTERS:
             self._save_trigger_register(name, _value)
         for editor in self.register_editors.values():
@@ -1476,6 +1662,8 @@ class tab_capture(QtCore.QObject):
         name = os.path.basename((filename or "").strip()) or "-"
         self.lab_current_dat.setText(name)
         self.lab_file.setText(name)
+        if os.path.dirname((filename or "").strip()):
+            self.lab_folder.setText(os.path.dirname(os.path.abspath(filename)))
 
     def _apply_rt_selection(self) -> bool:
         if getattr(self, "_geometry_rt_managed", False):
@@ -1878,8 +2066,11 @@ class tab_capture(QtCore.QObject):
         value = max(0, min(999, int(value)))
         return f"{value:03d}"
 
-    def filename_prefix(self) -> str:
-        return f"{self.csm_filename_prefix()}vth{self.asd_main_thr_text()}_"
+    def filename_prefix(self, *, threshold_code=None) -> str:
+        chambers = (self.test_chamber_1_text(), self.test_chamber_2_text())
+        if threshold_code is None:
+            threshold_code = self.asd_main_thr_text()
+        return f"{self.csm_filename_prefix()}{chamber_filename_prefix(chambers)}vth{threshold_code}_"
 
     def csm_filename_prefix(self) -> str:
         if not self.include_csm_in_filename():
@@ -1900,6 +2091,12 @@ class tab_capture(QtCore.QObject):
             "bpf_filter": self.edit_filter.text().strip(),
             "output_dir": str(output_dir or ""),
             "data_file": str(dat_path or ""),
+            "high_voltage": self.high_voltage_state(),
+            "team_leader": self.team_leader_text(),
+            "test_chamber_1": self.test_chamber_1_text(),
+            "test_chamber_2": self.test_chamber_2_text(),
+            "trailer_limit_enabled": self._trailer_capture_limit_config()[0],
+            "trailer_limit_count": self._trailer_capture_limit_config()[1],
             "rt_file": "" if getattr(self, "_geometry_rt_managed", False) else self.edit_rtfile.text().strip(),
             "nrt": "per geometry" if getattr(self, "_geometry_rt_managed", False) else (self.combo_nrt.currentData() or "auto"),
             "rt_catalogue_ranges": "per geometry" if getattr(self, "_geometry_rt_managed", False) else self.check_rt_catalogue_ranges.isChecked(),
@@ -1963,6 +2160,13 @@ class tab_capture(QtCore.QObject):
             print("[INFO] DAQ start cancelled before capture began.")
             return
 
+        if self.check_status_record.isChecked():
+            monitor = self._combined_monitor
+            problem = "Combined monitor is not available." if monitor is None else monitor.start_problem()
+            if problem:
+                QtWidgets.QMessageBox.information(self.parent, "Cannot record CSM & Mezz status", problem)
+                return
+
         if not self.save_isolated_hits():
             try:
                 from isolated_hits import neighbor_map_text
@@ -1972,7 +2176,11 @@ class tab_capture(QtCore.QObject):
                 return
 
         run = self._allocate_run_number()
-        out_path = self.backend.make_out_path(out_dir, run, prefix=self.filename_prefix())
+        threshold_code = self.asd_main_thr_text()
+        out_path = self.backend.make_out_path(out_dir, run, prefix=self.filename_prefix(threshold_code=threshold_code))
+        if self.check_status_record.isChecked():
+            self.lab_status_csv.setText("Status CSV: starting…")
+            self.lab_status_csv.setToolTip("")
         log_path = None
         if hasattr(self.backend, "prepare_run_log"):
             log_path = self.backend.prepare_run_log(
@@ -2003,6 +2211,11 @@ class tab_capture(QtCore.QObject):
             print(f"Internal trigger enable: {en_int_trigger}")
             print(f"Periodic trigger enable: {enable_hit}")
         print(f"Event display buffer minimum hits: {self.event_buffer_min_hits()}")
+        trailer_limit_enabled, trailer_limit_count = self._trailer_capture_limit_config()
+        if trailer_limit_enabled:
+            print(f"Maximum trailers to capture: {trailer_limit_count}")
+        else:
+            print("Maximum trailers to capture: disabled")
         if acquisition_mode == 1:
             print(
                 "Triggerless settings: "
@@ -2018,13 +2231,21 @@ class tab_capture(QtCore.QObject):
                 min_event_hits=self.event_buffer_min_hits(),
                 save_isolated_hits=self.save_isolated_hits(),
                 tube_filters=self.triggerless_filter_settings(),
+                trailer_limit_enabled=trailer_limit_enabled,
+                trailer_limit_count=trailer_limit_count,
             )
         except Exception as exc:
             print(f"[ERROR] Cannot start capture: {exc}")
             return
+        if self.selected_run_profile() == RUN_PROFILE_TRIGGERED_INTERNAL:
+            self._set_monitor_activity_lock("internal_capture", True)
         self._begin_diagnostics(acquisition_mode, noise_test_mode)
         if not self._start_daq_hardware():
             print("[ERROR] Stopping capture because MiniDAQ hardware start failed.")
+            self.backend.stop_capture()
+            return
+
+        if not self._start_capture_monitor(out_path, run, threshold_code):
             self.backend.stop_capture()
             return
 
@@ -2038,11 +2259,16 @@ class tab_capture(QtCore.QObject):
         self.btn_refresh.setEnabled(False)
         self.combo_acquisition_mode.setEnabled(False)
         self.spin_event_buffer_min_hits.setEnabled(False)
+        self.limit_event_no.setEnabled(False)
+        self.spin_event_limit.setEnabled(False)
+        self.check_status_record.setEnabled(False)
+        self.spin_status_record_interval.setEnabled(False)
         self._update_mode_settings()
         self.btn_stop.setEnabled(True)
 
     def stop(self):
         self._stop_daq_hardware()
+        self._stop_capture_monitor()
 
         if self.backend:
             self.backend.stop_capture()
@@ -2053,6 +2279,10 @@ class tab_capture(QtCore.QObject):
         self.btn_process.setEnabled(True)
         self.combo_acquisition_mode.setEnabled(True)
         self.spin_event_buffer_min_hits.setEnabled(True)
+        self.limit_event_no.setEnabled(True)
+        self._on_event_limit_toggled(self.limit_event_no.isChecked())
+        self.check_status_record.setEnabled(True)
+        self._on_status_record_toggled(self.check_status_record.isChecked())
         self._update_mode_settings()
         self.btn_stop.setEnabled(False)
 
@@ -2169,6 +2399,7 @@ class tab_capture(QtCore.QObject):
         self.lab_trg.setText(str(int(snap.triggers)))
         self.lab_hit.setText(str(int(snap.hits_total)))
         self.lab_evbuf.setText(str(int(snap.events_buffered)))
+        self.lab_nonempty.setText(str(int(getattr(snap, "non_empty_events", 0))))
         self.lab_abort_burst.setText(str(int(getattr(snap, "abort_burst", 0))))
 
         self.lab_err_eid.setText(str(int(snap.err_event_id)))
@@ -2193,14 +2424,225 @@ class tab_capture(QtCore.QObject):
 
     @QtCore.pyqtSlot()
     def _on_run_finished(self):
+        self._set_monitor_activity_lock("internal_capture", False)
         if self.noise_scan.on_run_finished():
             return
         self._stop_daq_hardware()
+        self._stop_capture_monitor()
         self.btn_start.setEnabled(True)
         self.combo_iface.setEnabled(True)
         self.btn_refresh.setEnabled(True)
         self.btn_process.setEnabled(True)
         self.combo_acquisition_mode.setEnabled(True)
         self.spin_event_buffer_min_hits.setEnabled(True)
+        self.limit_event_no.setEnabled(True)
+        self._on_event_limit_toggled(self.limit_event_no.isChecked())
+        self.check_status_record.setEnabled(True)
+        self._on_status_record_toggled(self.check_status_record.isChecked())
+        self._update_mode_settings()
         self.btn_stop.setEnabled(False)
         self._update_isolated_hit_control()
+
+
+    def _on_event_limit_toggled(self, checked: bool):
+        self.spin_event_limit.setEnabled(bool(checked) and self.btn_start.isEnabled())
+
+
+
+    def _on_status_record_toggled(self, checked: bool):
+        if (self.selected_run_profile() != RUN_PROFILE_TRIGGERED_INTERNAL
+                and not self._noise_scan_status_record_disabled):
+            self._status_record_preference = bool(checked)
+        self.spin_status_record_interval.setEnabled(
+            bool(checked) and self.btn_start.isEnabled()
+            and self.selected_run_profile() != RUN_PROFILE_TRIGGERED_INTERNAL
+            and not self._noise_scan_status_record_disabled
+        )
+        self.lab_status_csv.setVisible(bool(checked))
+        if checked and not self.lab_status_csv.text():
+            self.lab_status_csv.setText("Status CSV: chosen when capture starts")
+
+
+
+    def _sync_status_record_mode(self):
+        internal = self.selected_run_profile() == RUN_PROFILE_TRIGGERED_INTERNAL
+        unavailable = internal or self._noise_scan_status_record_disabled
+        requested = bool(self._status_record_preference) and not unavailable
+        self.check_status_record.blockSignals(True)
+        self.check_status_record.setChecked(requested)
+        self.check_status_record.blockSignals(False)
+        self.check_status_record.setEnabled(not unavailable and self.btn_start.isEnabled())
+        self.spin_status_record_interval.setEnabled(requested and self.btn_start.isEnabled())
+        self.lab_status_csv.setVisible(requested)
+        if requested and not self.lab_status_csv.text():
+            self.lab_status_csv.setText("Status CSV: chosen when capture starts")
+
+
+
+    def set_noise_scan_status_record_disabled(self, disabled: bool):
+        self._noise_scan_status_record_disabled = bool(disabled)
+        if not disabled:
+            self.settings.setValue("run/status_record_enabled", self._status_record_preference)
+        self._sync_status_record_mode()
+
+
+
+    def set_combined_monitor(self, monitor):
+        self._combined_monitor = monitor
+        monitor.interval.setValue(self.spin_status_record_interval.value())
+        self.spin_status_record_interval.valueChanged.connect(monitor.interval.setValue)
+        monitor.interval.valueChanged.connect(self._sync_status_record_interval)
+        self._sync_noise_scan_monitor_lock()
+
+
+
+    def _set_monitor_activity_lock(self, reason, locked):
+        monitor = self._combined_monitor
+        if monitor is not None:
+            monitor.set_activity_locked(reason, locked)
+
+
+
+    def _sync_noise_scan_monitor_lock(self):
+        self._set_monitor_activity_lock(
+            "noise_scan",
+            self.noise_scan.is_active(),
+        )
+
+
+
+    def _sync_status_record_interval(self, seconds):
+        self.spin_status_record_interval.blockSignals(True)
+        self.spin_status_record_interval.setValue(round(seconds))
+        self.spin_status_record_interval.blockSignals(False)
+        self._save_settings()
+
+
+
+    def _start_capture_monitor(self, out_path, run_number, threshold_code):
+        if not self.check_status_record.isChecked():
+            return True
+        monitor = self._combined_monitor
+        if monitor is None:
+            print("[ERROR] Combined monitor is not available for this capture.")
+            return False
+        monitor.interval.setValue(self.spin_status_record_interval.value())
+        monitor.lineEdit_csv_directory.setText(os.path.dirname(out_path))
+        if not monitor.start_for_capture(run_number, threshold_code):
+            print("[ERROR] Combined monitor could not start; stopping capture.")
+            return False
+        self._capture_monitor_worker = monitor.worker
+        csv_path = monitor.get_csv_filename()
+        self.lab_status_csv.setText(f"Status CSV: {os.path.basename(csv_path)}")
+        self.lab_status_csv.setToolTip(csv_path)
+        return True
+
+
+
+    def _stop_capture_monitor(self):
+        monitor = self._combined_monitor
+        if monitor is not None and monitor.worker is self._capture_monitor_worker and self._capture_monitor_worker is not None:
+            monitor.stop()
+        self._capture_monitor_worker = None
+
+
+
+    def _trailer_capture_limit_config(self):
+        return self.limit_event_no.isChecked(), int(self.spin_event_limit.value())
+
+
+
+    def _set_high_voltage_state(self, checked: bool, *, save: bool, notify: bool = True):
+        checked = bool(checked)
+        self.high_v.blockSignals(True)
+        self.high_v.setChecked(checked)
+        self.high_v.setText("High Voltage ON" if checked else "High Voltage OFF")
+        self.high_v.setStyleSheet(
+            "background-color: lightgreen;" if checked else "background-color: lightcoral;"
+        )
+        self.high_v.blockSignals(False)
+        self.high_voltage_log = "ON" if checked else "OFF"
+        if save:
+            self._save_settings()
+        if notify:
+            self.high_voltage_changed.emit(self.high_voltage_log)
+
+
+
+    def high_voltage_toggled(self, checked: bool):
+        self._set_high_voltage_state(checked, save=True)
+        print(
+            f"[INFO] High voltage {self.high_voltage_log}; "
+            "the state will be recorded in this run's configuration and summary data."
+        )
+
+
+
+    def high_voltage_state(self) -> str:
+        return "ON" if bool(self.high_v.isChecked()) else "OFF"
+
+
+
+    def set_run_context_callbacks(
+        self,
+        *,
+        test_chamber_1_callback=None,
+        test_chamber_2_callback=None,
+    ):
+        self._test_chamber_1_callback = test_chamber_1_callback
+        self._test_chamber_2_callback = test_chamber_2_callback
+        self.refresh_testing_chamber_display()
+
+
+
+    def set_testing_chamber_display(self, chamber_1: str, chamber_2: str):
+        self.lab_test_chamber_1.setText(str(chamber_1 or "-").strip() or "-")
+        self.lab_test_chamber_2.setText(str(chamber_2 or "-").strip() or "-")
+
+
+
+    def refresh_testing_chamber_display(self):
+        self.set_testing_chamber_display(
+            self.test_chamber_1_text(),
+            self.test_chamber_2_text(),
+        )
+
+
+
+    def test_chamber_1_text(self) -> str:
+        if callable(self._test_chamber_1_callback):
+            try:
+                return str(self._test_chamber_1_callback() or "").strip().lower()
+            except Exception:
+                pass
+        return str(self.settings.value("run/test_chamber_1", "", type=str) or "").strip().lower()
+
+
+
+    def test_chamber_2_text(self) -> str:
+        if callable(self._test_chamber_2_callback):
+            try:
+                return str(self._test_chamber_2_callback() or "").strip().lower()
+            except Exception:
+                pass
+        return str(self.settings.value("run/test_chamber_2", "", type=str) or "").strip().lower()
+
+
+
+    def _update_current_run_label(self, value: int):
+        self.lab_current_run.setText(str(int(value) - 1) if int(value) > 1 else "-")
+
+
+
+    def _update_internal_trigger_status(self):
+        internal = self.selected_run_profile() == RUN_PROFILE_TRIGGERED_INTERNAL
+        indicator = self.lab_internal_trigger_status
+        indicator.setText("Internal Trigger ON" if internal else "Internal Trigger OFF")
+        indicator.setStyleSheet(
+            "background-color: lightgreen;" if internal else "background-color: lightcoral;"
+        )
+
+
+
+    def team_leader_text(self) -> str:
+        return str(self.settings.value("last/leading_user", "", type=str) or "").strip()

@@ -123,9 +123,11 @@ class Lpgbt:
         self.program_end = None
         self.cancelled = False
         self.worker_read_CSM_idcode = None
+        self.load_results = []  # load_lpgbt returns these in turn, then True.
         self.file_path_box = SimpleNamespace(text=lambda: "x.bit", setText=lambda text: log.append(("bitfile", text)))
-        slave = Checkbox(log, lambda value: self.slave_control(0, "enable" if value else "disable"))
-        self.uplink_status_component = [None, slave, None, None]
+        self.slave_results = []  # slave_control returns these in turn, then True.
+        # Upstream c374269: the link entries are labels; there is no slave checkbox.
+        self.uplink_status_component = [None] * 4
 
     @property
     def worker_load_CSM_bit(self):
@@ -133,9 +135,11 @@ class Lpgbt:
 
     def load_lpgbt(self, csm, is_master):
         self.log.append(("load", "master" if is_master else "slave"))
+        return self.load_results.pop(0) if self.load_results else True
 
     def slave_control(self, csm, state):
-        self.log.append(("slave", "enable" if state == "enable" else "disable"))
+        self.log.append(("slave", "enable" if state == csm_qc.Qt.Checked else "disable"))
+        return self.slave_results.pop(0) if self.slave_results else True
 
     def update_status(self):
         self.log.append(("update_status",))
@@ -186,12 +190,18 @@ class Mezz:
         self.thresholds = []
         self.spinBox_ASD_main_thr = SimpleNamespace(setValue=self.thresholds.append)
         self.scans = 0
+        self._scan_selection_method = "chamber-depend"
+        self.scan_methods = []
+
+    def set_scan_selection_method(self, method):
+        self._scan_selection_method = method
 
     def check_all_checkboxes(self, csm, state):
         self.selected[csm] = set(range(20)) if state == csm_qc.Qt.Checked else set()
 
     def mezz_scan(self):
         self.scans += 1
+        self.scan_methods.append(self._scan_selection_method)
         self.log.append(("mezz_scan",))
         detected = self.detect_by_scan.pop(0) if self.detect_by_scan else self.detected
         self.selected[0] &= set(detected)
@@ -308,6 +318,24 @@ class Backend:
         return self.running
 
 
+class ProfileCombo:
+    """The capture page's run profile selector: item data are the RUN_PROFILE_* numbers."""
+
+    def __init__(self, capture):
+        self.capture, self.index = capture, 0
+
+    def findData(self, profile):
+        return profile if profile in (0, 1, 2, 3, 4) else -1
+
+    def currentIndex(self):
+        return self.index
+
+    def setCurrentIndex(self, index):
+        if index != self.index:
+            self.index = index
+            self.capture._on_acquisition_mode_changed(index)
+
+
 class Capture:
     def __init__(self, clock, backend, log):
         self.clock, self.backend, self.log = clock, backend, log
@@ -323,6 +351,18 @@ class Capture:
         self.dies_at = None
         self.begun = None
         self.seen = {}
+        self.combo_acquisition_mode = ProfileCombo(self)
+        self.profile_write_fails = False
+        self.profiles_written = []
+
+    def selected_run_profile(self):
+        return self.combo_acquisition_mode.index
+
+    def _on_acquisition_mode_changed(self, index):
+        if self.profile_write_fails and index == csm_qc.CAPTURE_RUN_PROFILE:
+            self.combo_acquisition_mode.index = 0  # The page falls back to the previous profile.
+            return
+        self.profiles_written.append(index)
 
     def run_plot_live_labels(self):
         return {"TDC overall"}
@@ -350,7 +390,8 @@ class Capture:
                                decode_error_total=int(errors.sum()))
 
     def start(self):
-        self.seen = dict(folder=self.folder, preflight=self._daq_preflight_callback)
+        self.seen = dict(folder=self.folder, preflight=self._daq_preflight_callback,
+                         profile=self.selected_run_profile())
         self.log.append(("capture_start",))
         self.backend.running = True
         self.begun = self.clock()
@@ -659,7 +700,7 @@ class PrbsTests(unittest.TestCase):
         self.assertEqual(sim.hw.prbs_reads, 0)
         self.assertIn(("prbs", "skip"), sim.ui.steps)
         summary = sim.summary()
-        self.assertEqual(summary["results"]["prbs"], {"skipped": True})
+        self.assertEqual(summary["results"]["prbs"], {"skipped": True, "reason": "target BER 0"})
         step = next(s for s in summary["steps"] if s["name"].startswith("4."))
         self.assertEqual(step["result"], "SKIPPED")
 
@@ -829,7 +870,8 @@ class DlineBerTests(unittest.TestCase):
         self.assertEqual(sim.drive()[0], "PASS")
         self.assertEqual(sim.hw.ber_reads, 0)
         self.assertIn(("ber", "skip"), sim.ui.steps)
-        self.assertEqual(sim.summary()["results"]["dline_ber"], {"skipped": True})
+        self.assertEqual(sim.summary()["results"]["dline_ber"],
+                         {"skipped": True, "reason": "target BER 0"})
 
     def test_counts_older_than_the_step_are_ignored(self):
         sim = Sim(self)
@@ -847,10 +889,10 @@ class DlineBerTests(unittest.TestCase):
 
 
 class MonitorTests(unittest.TestCase):
-    def test_runs_twenty_scans_every_five_seconds_in_the_run_folder(self):
+    def test_runs_twenty_scans_every_three_seconds_in_the_run_folder(self):
         sim = Sim(self)
         folder = sim.drive()[2]
-        self.assertEqual((sim.monitor.seen_interval, sim.monitor.seen_limit), (5.0, 20))
+        self.assertEqual((sim.monitor.seen_interval, sim.monitor.seen_limit), (3.0, 20))
         self.assertTrue((Path(folder) / "monitor_1.csv").is_file())
         self.assertFalse(sim.monitor.csm.checkbox_list[1].isChecked())
 
@@ -943,7 +985,8 @@ class CaptureTests(unittest.TestCase):
     def test_uses_the_run_folder_and_skips_the_preflight_popup(self):
         sim = Sim(self)
         folder = sim.drive()[2]
-        self.assertEqual(sim.capture.seen, {"folder": folder, "preflight": None})
+        self.assertEqual(sim.capture.seen, {"folder": folder, "preflight": None,
+                                            "profile": csm_qc.CAPTURE_RUN_PROFILE})
 
     def test_plots_are_raw_adc_even_if_fit_only_was_ticked(self):
         sim = Sim(self)
@@ -958,14 +1001,42 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(sim.drive()[0], "PASS")
         self.assertTrue(any("[1, 2, 3]" in flag for flag in sim.summary()["flags"]))
 
-    def test_dead_tdc_and_overflow_are_flagged(self):
+    def test_overflow_is_flagged(self):
         sim = Sim(self)
-        sim.capture.tdc_hits = 0
         sim.capture.overflow = 4
         self.assertEqual(sim.drive()[0], "PASS")
-        flags = " ".join(sim.summary()["flags"])
-        self.assertIn("no hits", flags)
-        self.assertIn("overflow", flags)
+        self.assertIn("overflow", " ".join(sim.summary()["flags"]))
+
+    def test_a_tdc_without_hits_fails_even_with_enough_triggers(self):
+        sim = Sim(self)
+        sim.capture.tdc_hits = 0
+        verdict, reason, _folder = sim.drive()
+        self.assertEqual(verdict, "FAIL")
+        self.assertIn("No hits in the ADC plot of TDC 00, 01", reason)
+        self.assertGreaterEqual(sim.summary()["results"]["capture"]["triggers"], 20)
+
+    def test_runs_triggered_internal_and_restores_the_operators_profile(self):
+        sim = Sim(self)
+        sim.capture.combo_acquisition_mode.index = 1  # The operator left Triggerless selected.
+        self.assertEqual(sim.drive()[0], "PASS")
+        self.assertEqual(sim.capture.seen["profile"], csm_qc.CAPTURE_RUN_PROFILE)
+        self.assertEqual(sim.capture.profiles_written, [csm_qc.CAPTURE_RUN_PROFILE, 1])
+        self.assertEqual(sim.capture.selected_run_profile(), 1)
+        self.assertEqual(sim.summary()["results"]["capture"]["run_profile"], "Triggered_internal")
+
+    def test_profile_already_selected_is_written_again(self):
+        sim = Sim(self)
+        sim.capture.combo_acquisition_mode.index = csm_qc.CAPTURE_RUN_PROFILE
+        self.assertEqual(sim.drive()[0], "PASS")
+        self.assertEqual(sim.capture.profiles_written[0], csm_qc.CAPTURE_RUN_PROFILE)
+
+    def test_profile_that_will_not_apply_fails_before_capturing(self):
+        sim = Sim(self)
+        sim.capture.profile_write_fails = True
+        verdict, reason, _folder = sim.drive()
+        self.assertEqual(verdict, "FAIL")
+        self.assertIn("Triggered_internal", reason)
+        self.assertNotIn("capture_start", sim.actions())
 
     def test_missing_plots_fail(self):
         sim = Sim(self)
@@ -1196,6 +1267,12 @@ class RealTabTests(unittest.TestCase):
         mezz.csm_indicator_list[0][7][2].setStyleSheet("background-color: red; border: 1px solid black;")
         self.assertEqual(run._indicator_errors(), ["Mezz7 D-line lock"])
 
+    def test_real_mezz_scan_mode_switch(self):
+        mezz = tab_mezz(self.host, object())
+        self.assertEqual(mezz._scan_selection_method, "chamber-depend")
+        mezz.set_scan_selection_method("auto")
+        self.assertEqual(mezz._expected_mezz_by_csm(), {0: set(), 1: set()})
+
     def test_real_mezz_threshold_control(self):
         mezz = tab_mezz(self.host, object())
         mezz.spinBox_ASD_main_thr.setValue(99)
@@ -1209,6 +1286,18 @@ class RealTabTests(unittest.TestCase):
         self.assertFalse(lpgbt.load_fpga_bit_ethernet(0, on_programmed=print))
         self.assertIsNone(lpgbt.worker_read_CSM_idcode)
         self.assertIsNone(lpgbt.worker_load_CSM_bit)
+
+    def test_slave_step_on_the_real_lpgbt_page(self):
+        lpgbt = tab_lpgbt(self.host, object(), ethernet_device_callback=lambda: "")
+        calls = []
+        lpgbt.slave_control = lambda csm, state: calls.append(("slave", csm, state)) or True
+        lpgbt.load_lpgbt = lambda csm, is_master: calls.append(("load", csm, is_master)) or True
+        run = csm_qc.CsmQcRun(SimpleNamespace(eth=None, lpgbt=lpgbt), csm_qc.QcSettings("s", "o", "b", "d"),
+                              Ui(), clock=Clock())
+        for _delay in run._step_slave():
+            run.clock.t += _delay
+        self.assertEqual(calls, [("slave", 0, csm_qc.Qt.Unchecked), ("slave", 0, csm_qc.Qt.Checked),
+                                 ("load", 0, 0)])
 
     def test_real_monitor_controls(self):
         monitor = tab_monitor(self.host, object())
@@ -1225,6 +1314,7 @@ class RealCaptureTabTests(unittest.TestCase):
         cls.app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
 
     def test_real_capture_controls_the_sequence_changes_and_restores(self):
+        import tab_capture as tab_capture_module
         from tab_capture import tab_capture
         with tempfile.TemporaryDirectory() as directory, patch(
             "tab_capture.SETTINGS_FILE", str(Path(directory) / "settings.ini")
@@ -1239,6 +1329,13 @@ class RealCaptureTabTests(unittest.TestCase):
             capture.set_run_plot_saving_control(selection_callback=selection, plot_labels_callback=lambda: ["ADC overall"])
             preflight = capture._daq_preflight_callback = Mock()
             folder = capture.edit_outdir.text()
+            written = []
+            # No hardware here: record the run-mode register write instead.
+            capture._set_minidaq_run_modes = lambda mode, noise, **trigger: written.append(
+                (mode, noise, trigger)) or (mode, noise)
+            capture.combo_acquisition_mode.setCurrentIndex(
+                capture.combo_acquisition_mode.findData(tab_capture_module.RUN_PROFILE_TRIGGERLESS))
+            written.clear()
             run = csm_qc.CsmQcRun(
                 SimpleNamespace(eth=None, lpgbt=SimpleNamespace(rxprbssel=[0]), capture=capture, adc=adc, backend=backend),
                 csm_qc.QcSettings("s", "o", "b", directory), Ui())
@@ -1249,12 +1346,140 @@ class RealCaptureTabTests(unittest.TestCase):
             self.assertIsNone(capture._daq_preflight_callback)
             self.assertFalse(adc.chk_fit_only.isChecked())
             self.assertIn("ADC overall", selection.call_args.args[0])
+            self.assertEqual(csm_qc.CAPTURE_RUN_PROFILE, tab_capture_module.RUN_PROFILE_TRIGGERED_INTERNAL)
+            self.assertEqual(capture.selected_run_profile(), csm_qc.CAPTURE_RUN_PROFILE)
+            self.assertEqual(written, [(0, 0, {"en_int_trigger": 1, "enable_hit": 1})])
 
             run._run_restores()
+            self.assertEqual(capture.selected_run_profile(), tab_capture_module.RUN_PROFILE_TRIGGERLESS)
             self.assertEqual(capture.edit_outdir.text(), folder)
             self.assertIs(capture._daq_preflight_callback, preflight)
             self.assertTrue(adc.chk_fit_only.isChecked())
             self.assertEqual(run.flags, [])
+
+
+class MergedTabTests(unittest.TestCase):
+    """Behaviour the upstream c374269 tabs changed."""
+
+    def test_failed_lpgbt_load_fails_the_step(self):
+        sim = Sim(self)
+        sim.lpgbt.load_results = [True, False]  # Master loads; the slave fails its 3 attempts.
+        verdict, reason, _folder = sim.drive()
+        self.assertEqual(verdict, "FAIL")
+        self.assertIn("slave lpGBT configuration failed", reason)
+        self.assertEqual(sim.ui.redo_asked[0][0], "2. Toggle slave link, load slave lpGBT")
+
+    def test_slave_link_that_cannot_be_enabled_fails_the_step(self):
+        sim = Sim(self)
+        sim.lpgbt.slave_results = [True, False]
+        verdict, reason, _folder = sim.drive()
+        self.assertEqual(verdict, "FAIL")
+        self.assertIn("Could not enable the CSM0 slave link", reason)
+        self.assertEqual([e for e in sim.log if e[0] == "load"], [("load", "master")])
+
+    def test_scan_uses_auto_mode_and_restores_the_operators_mode(self):
+        sim = Sim(self)
+        self.assertEqual(sim.drive()[0], "PASS")
+        self.assertEqual(set(sim.mezz.scan_methods), {"auto"})
+        self.assertEqual(sim.mezz._scan_selection_method, "chamber-depend")
+
+
+class SkipAndRunSettingsTests(unittest.TestCase):
+    def test_monitoring_runs_are_operator_settable(self):
+        sim = Sim(self, monitor_scans=7)
+        sim.monitor.rows = 7
+        self.assertEqual(sim.drive()[0], "PASS")
+        self.assertEqual(sim.monitor.seen_limit, 7)
+        summary = sim.summary()
+        self.assertEqual(summary["monitor_scans"], 7)
+        self.assertEqual(summary["results"]["monitor_scans"], 7)
+
+    def test_too_few_of_the_requested_scans_fail(self):
+        sim = Sim(self, monitor_scans=30)
+        sim.monitor.rows = 29
+        verdict, reason, _folder = sim.drive()
+        self.assertEqual(verdict, "FAIL")
+        self.assertIn("29/30", reason)
+
+    def test_long_monitoring_gets_more_time(self):
+        settings = csm_qc.QcSettings("s", "o", "b", "d", monitor_scans=100)
+        self.assertGreater(settings.monitor_scans * csm_qc.MONITOR_TIMEOUT_PER_SCAN_S,
+                           csm_qc.MONITOR_TIMEOUT_S)
+
+    def test_spectra_run_settings_are_used(self):
+        sim = Sim(self, capture_min_s=10.0, capture_max_s=20.0, capture_min_triggers=5)
+        self.assertEqual(sim.drive()[0], "PASS")
+        seconds = sim.summary()["results"]["capture"]["seconds"]
+        self.assertGreaterEqual(seconds, 10.0)
+        self.assertLess(seconds, 11.0)
+        self.assertEqual(sim.summary()["spectra_run"],
+                         {"min_seconds": 10.0, "max_seconds": 20.0, "min_triggers": 5})
+
+    def test_spectra_minimum_triggers_is_used(self):
+        sim = Sim(self, capture_min_triggers=1000)
+        verdict, reason, _folder = sim.drive()
+        self.assertEqual(verdict, "FAIL")
+        self.assertIn("need at least 1000.", reason)
+
+    def test_skipped_prbs_configures_but_does_not_measure(self):
+        sim = Sim(self, skip_prbs=True)
+        verdict, note, _folder = sim.drive()
+        self.assertEqual(verdict, "PASS")
+        self.assertEqual(len([e for e in sim.log if e[0] == "prbs"]), 6)  # None, PRBS-31, None
+        self.assertEqual(sim.hw.prbs_reads, 0)
+        self.assertIn(("prbs", "skip"), sim.ui.steps)
+        self.assertEqual(sim.summary()["results"]["prbs"],
+                         {"skipped": True, "reason": "skipped by the operator"})
+        self.assertEqual(note, "Skipped: PRBS.")
+
+    def test_skipped_ber_monitor_reads_nothing(self):
+        sim = Sim(self, skip_dline=True)
+        self.assertEqual(sim.drive()[0], "PASS")
+        self.assertEqual(sim.hw.ber_reads, 0)
+        self.assertIn(("ber", "skip"), sim.ui.steps)
+
+    def test_skipped_monitoring_does_not_start(self):
+        sim = Sim(self, skip_monitor=True)
+        self.assertEqual(sim.drive()[0], "PASS")
+        self.assertNotIn("monitor_start", sim.actions())
+        self.assertIn(("monitor", "skip"), sim.ui.steps)
+        self.assertIn("capture_start", sim.actions())
+
+    def test_skipped_spectra_run_does_not_capture(self):
+        sim = Sim(self, skip_capture=True)
+        self.assertEqual(sim.drive()[0], "PASS")
+        self.assertNotIn("capture_start", sim.actions())
+        self.assertNotIn("show_adc_plots", sim.actions())
+        self.assertIn(("capture", "skip"), sim.ui.steps)
+        self.assertEqual(sim.adc.saved, [])
+
+    def test_every_skip_is_in_both_reports(self):
+        sim = Sim(self, skip_prbs=True, dline_target=0.0, skip_monitor=True, skip_capture=True)
+        verdict, note, folder = sim.drive()
+        self.assertEqual(verdict, "PASS")
+        self.assertEqual(note, "Skipped: PRBS, BER monitor, Monitoring, Spectra run.")
+        summary = sim.summary()
+        self.assertEqual(summary["skipped"], {
+            "PRBS": "skipped by the operator", "BER monitor": "target BER 0",
+            "Monitoring": "skipped by the operator", "Spectra run": "skipped by the operator"})
+        results = [step["result"] for step in summary["steps"]]
+        self.assertEqual(results.count("SKIPPED"), 4)
+        text = (Path(folder) / "qc_summary.txt").read_text()
+        self.assertIn("PRBS BER skipped (skipped by the operator)", text)
+        self.assertIn("D-line BER skipped (target BER 0)", text)
+        self.assertIn("Monitoring:    skipped (skipped by the operator)", text)
+        self.assertIn("Spectra run:   skipped (skipped by the operator)", text)
+        self.assertIn("Skipped:       PRBS (skipped by the operator); BER monitor (target BER 0)", text)
+
+    def test_report_shows_the_run_settings_when_nothing_is_skipped(self):
+        sim = Sim(self)
+        verdict, note, folder = sim.drive()
+        self.assertEqual((verdict, note), ("PASS", ""))
+        text = (Path(folder) / "qc_summary.txt").read_text()
+        self.assertIn("Monitoring:    20 scans", text)
+        self.assertIn("Spectra run:   Triggered_internal, 30 to 60 s, at least 20 triggers", text)
+        self.assertNotIn("Skipped:", text)
+        self.assertEqual(sim.summary()["skipped"], {})
 
 
 class PageTests(unittest.TestCase):
@@ -1308,6 +1533,51 @@ class PageTests(unittest.TestCase):
         settings, problem = page.read_inputs()
         self.assertIsNone(problem)
         self.assertEqual((settings.prbs_target, settings.dline_target), (0.0, 0.0))
+
+    def test_run_setting_defaults(self):
+        settings, problem = self.page().read_inputs()
+        self.assertIsNone(problem)
+        self.assertEqual((settings.monitor_scans, settings.capture_min_s, settings.capture_max_s,
+                          settings.capture_min_triggers), (20, 30.0, 60.0, 20))
+        self.assertFalse(any((settings.skip_prbs, settings.skip_dline,
+                              settings.skip_monitor, settings.skip_capture)))
+
+    def test_run_settings_reach_the_sequence(self):
+        page = self.page()
+        page.spin_monitor_scans.setValue(50)
+        page.spin_capture_min_s.setValue(45)
+        page.spin_capture_max_s.setValue(90)
+        page.spin_capture_triggers.setValue(100)
+        settings, problem = page.read_inputs()
+        self.assertIsNone(problem)
+        self.assertEqual((settings.monitor_scans, settings.capture_min_s, settings.capture_max_s,
+                          settings.capture_min_triggers), (50, 45.0, 90.0, 100))
+
+    def test_shorter_time_above_longer_time_is_refused(self):
+        page = self.page()
+        page.spin_capture_min_s.setValue(70)
+        settings, problem = page.read_inputs()
+        self.assertIsNone(settings)
+        self.assertIn("spectra", problem)
+        page.skip_boxes["capture"].setChecked(True)  # Irrelevant once skipped.
+        self.assertIsNone(page.read_inputs()[1])
+
+    def test_skip_boxes_disable_their_inputs_and_reach_the_sequence(self):
+        page = self.page()
+        widgets = {"prbs": page.edit_prbs_target, "dline": page.edit_dline_target,
+                   "monitor": page.spin_monitor_scans, "capture": page.spin_capture_min_s}
+        for key, box in page.skip_boxes.items():
+            box.setChecked(True)
+            self.assertFalse(widgets[key].isEnabledTo(page), key)
+        page.edit_prbs_target.setText("not a number")  # Ignored while skipped.
+        settings, problem = page.read_inputs()
+        self.assertIsNone(problem)
+        self.assertTrue(all((settings.skip_prbs, settings.skip_dline,
+                             settings.skip_monitor, settings.skip_capture)))
+        self.assertEqual((settings.prbs_target, settings.dline_target), (0.0, 0.0))
+        self.assertEqual(settings.skip_reason("prbs"), "skipped by the operator")
+        page.skip_boxes["monitor"].setChecked(False)
+        self.assertTrue(page.spin_monitor_scans.isEnabledTo(page))
 
     def test_redo_pop_up_buttons(self):
         page = self.page()

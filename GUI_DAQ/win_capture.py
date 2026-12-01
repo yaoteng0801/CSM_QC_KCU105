@@ -14,6 +14,7 @@ native end-to-end tests can run against it (test_win_capture.py):
 
     python win_capture.py (--device DEV | --input-pcap FILE) --output FILE
                           [--filter BPF] [--isolation-map FILE] [--dispatch-limit N]
+                          [--max-trailers N]
 """
 
 from __future__ import annotations
@@ -55,7 +56,7 @@ def _is_empty_word(word: bytes) -> bool:
 class CaptureEngine:
     """Per-packet processing shared by live and offline capture."""
 
-    def __init__(self, isolation_map_path: Optional[str] = None):
+    def __init__(self, isolation_map_path: Optional[str] = None, max_trailers: int = 0):
         self.isolation = IsolatedHitFilter()
         if isolation_map_path and not self.isolation.load(isolation_map_path):
             raise ValueError(f"invalid_isolation_map path={isolation_map_path}")
@@ -66,8 +67,36 @@ class CaptureEngine:
         self.analysis_dropped_chunks = 0
         self.analysis_dropped_bytes = 0
         self.last_packet = -1
+        self.total_trailers = 0
+        self.max_trailers = max(0, int(max_trailers or 0))
+
+    @property
+    def trailer_limit_reached(self) -> bool:
+        return bool(self.max_trailers) and self.total_trailers >= self.max_trailers
+
+    def _count_trailers(self, offset: int) -> None:
+        """Count trailer words written from ``offset``; cut the batch at the limit."""
+        end = len(self.batch)
+        if end <= offset:
+            return
+        if _np is not None:
+            heads = _np.frombuffer(self.batch, dtype=_np.uint8, count=end - offset,
+                                   offset=offset)[::WORD_SIZE]
+            hits = _np.flatnonzero((heads >> 4) == 0xC)
+            del heads  # A live view blocks resizing the bytearray.
+        else:
+            hits = [i for i, pos in enumerate(range(offset, end, WORD_SIZE))
+                    if self.batch[pos] >> 4 == 0xC]
+        if self.max_trailers and self.total_trailers + len(hits) >= self.max_trailers:
+            last = int(hits[self.max_trailers - self.total_trailers - 1])
+            del self.batch[offset + (last + 1) * WORD_SIZE:]
+            self.total_trailers = self.max_trailers
+        else:
+            self.total_trailers += len(hits)
 
     def handle_packet(self, packet: bytes, wire_length: int) -> None:
+        if self.trailer_limit_reached:
+            return
         caplen = len(packet)
         if caplen < DATA_START + POSTLOAD + 2:
             return
@@ -100,6 +129,7 @@ class CaptureEngine:
                     word = payload[offset:offset + WORD_SIZE]
                     if not _is_empty_word(word):
                         self.batch += word
+        self._count_trailers(before)
         self.total_bytes += len(self.batch) - before
         if wire_length != caplen:
             self.isolation.packet_loss()
@@ -111,14 +141,18 @@ class CaptureEngine:
 
     def finish(self) -> bytes:
         before = len(self.batch)
-        self.isolation.finish(self.batch)
+        # As the Linux helper: once the limit is reached, buffered events are not flushed.
+        if not self.trailer_limit_reached:
+            self.isolation.finish(self.batch)
+            self._count_trailers(before)
         self.total_bytes += len(self.batch) - before
         return self.take_batch()
 
     def stats_line(self, kernel: Tuple[int, int, int] = (0, 0, 0)) -> str:
         iso = self.isolation
         return (
-            f"MINIDAQ_STATS packets={self.total_packets} lost={self.lost_packets} "
+            f"MINIDAQ_STATS packets={self.total_packets} trailers={self.total_trailers} "
+            f"lost={self.lost_packets} "
             f"bytes={self.total_bytes} analysis_dropped_chunks={self.analysis_dropped_chunks} "
             f"analysis_dropped_bytes={self.analysis_dropped_bytes} "
             f"isolated_dropped={iso.dropped_hits} filtered_events={iso.filtered_events} "
@@ -162,12 +196,17 @@ def read_pcap(path: str) -> Iterator[Tuple[bytes, int]]:
             yield data, length
 
 
+def _report_trailer_limit(engine: CaptureEngine, line: Line) -> None:
+    if engine.trailer_limit_reached:
+        line(f"MINIDAQ_STATUS trailer_limit_reached total={engine.total_trailers}")
+
+
 def run_offline(pcap_path: str, output_path: str, *, isolation_map: Optional[str] = None,
                 line: Line = print, sink: Optional[Sink] = None,
-                dispatch_limit: int = DEFAULT_DISPATCH_LIMIT) -> int:
+                dispatch_limit: int = DEFAULT_DISPATCH_LIMIT, max_trailers: int = 0) -> int:
     """Replay a pcap file through the capture pipeline (tests, benchmarks)."""
     try:
-        engine = CaptureEngine(isolation_map)
+        engine = CaptureEngine(isolation_map, max_trailers)
     except ValueError as error:
         line(f"MINIDAQ_ERROR {error}")
         return 2
@@ -176,6 +215,8 @@ def run_offline(pcap_path: str, output_path: str, *, isolation_map: Optional[str
         in_dispatch = 0
         for packet, length in read_pcap(pcap_path):
             engine.handle_packet(packet, length)
+            if engine.trailer_limit_reached:
+                break
             in_dispatch += 1
             if in_dispatch >= dispatch_limit or len(engine.batch) >= FLUSH_THRESHOLD:
                 _write(output, engine.take_batch(), sink)
@@ -183,6 +224,7 @@ def run_offline(pcap_path: str, output_path: str, *, isolation_map: Optional[str
         _write(output, engine.take_batch(), sink)
         _write(output, engine.finish(), sink)
     line(engine.stats_line())
+    _report_trailer_limit(engine, line)
     line("MINIDAQ_STATUS stopped exit_code=0")
     return 0
 
@@ -193,12 +235,13 @@ def run_live(device: str, bpf: str, output_path: str, *, isolation_map: Optional
              timeout_ms: int = DEFAULT_TIMEOUT_MS,
              ring_buffer_bytes: int = DEFAULT_RING_BUFFER_BYTES,
              dispatch_limit: int = DEFAULT_DISPATCH_LIMIT,
-             stats_interval_ms: int = DEFAULT_STATS_INTERVAL_MS) -> int:
-    """Capture from a live interface until ``should_stop()`` returns True."""
+             stats_interval_ms: int = DEFAULT_STATS_INTERVAL_MS,
+             max_trailers: int = 0) -> int:
+    """Capture until ``should_stop()`` returns True or ``max_trailers`` trailers are saved."""
     import win_pcap
 
     try:
-        engine = CaptureEngine(isolation_map)
+        engine = CaptureEngine(isolation_map, max_trailers)
     except ValueError as error:
         line(f"MINIDAQ_ERROR {error}")
         return 2
@@ -237,6 +280,8 @@ def run_live(device: str, bpf: str, output_path: str, *, isolation_map: Optional
                     line(f"MINIDAQ_ERROR file_write_failed errno={error.errno} message={error.strerror}")
                     exit_code = 1
                     break
+                if engine.trailer_limit_reached:
+                    break
                 if result < 0:
                     if result != -2:  # PCAP_ERROR_BREAK
                         line(f"MINIDAQ_ERROR pcap_dispatch_failed message={win_pcap._err(lib, handle)}")
@@ -246,8 +291,11 @@ def run_live(device: str, bpf: str, output_path: str, *, isolation_map: Optional
                 if (now - last_stats) * 1000.0 >= stats_interval_ms:
                     line(engine.stats_line(win_pcap.stats(lib, handle)))
                     last_stats = now
-            _write(output, engine.finish(), sink)
+            if exit_code == 0:
+                _write(output, engine.finish(), sink)
         line(engine.stats_line(win_pcap.stats(lib, handle)))
+        if exit_code == 0:
+            _report_trailer_limit(engine, line)
     finally:
         lib.pcap_close(handle)
     line(f"MINIDAQ_STATUS stopped exit_code={exit_code}")
@@ -266,6 +314,8 @@ def main(argv=None) -> int:
     parser.add_argument("--ring-buffer-bytes", type=int, default=DEFAULT_RING_BUFFER_BYTES)
     parser.add_argument("--dispatch-limit", type=int, default=DEFAULT_DISPATCH_LIMIT)
     parser.add_argument("--stats-interval-ms", type=int, default=DEFAULT_STATS_INTERVAL_MS)
+    parser.add_argument("--max-trailers", type=int, default=0,
+                        help="stop after N event trailer words (0 = no limit)")
     args = parser.parse_args(argv)
 
     def line(text: str) -> None:
@@ -280,13 +330,15 @@ def main(argv=None) -> int:
 
     if args.input_pcap:
         return run_offline(args.input_pcap, args.output, isolation_map=args.isolation_map,
-                           line=line, sink=sink, dispatch_limit=args.dispatch_limit)
+                           line=line, sink=sink, dispatch_limit=args.dispatch_limit,
+                           max_trailers=args.max_trailers)
     try:
         return run_live(args.device, args.filter, args.output, isolation_map=args.isolation_map,
                         line=line, sink=sink, timeout_ms=args.timeout_ms,
                         ring_buffer_bytes=args.ring_buffer_bytes,
                         dispatch_limit=args.dispatch_limit,
-                        stats_interval_ms=args.stats_interval_ms)
+                        stats_interval_ms=args.stats_interval_ms,
+                        max_trailers=args.max_trailers)
     except KeyboardInterrupt:
         return 0
 

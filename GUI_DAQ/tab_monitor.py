@@ -17,6 +17,7 @@ class tab_monitor:
         self.parent = parent
         self.worker = None
         self.thread = None
+        self._activity_locks = set()
         self.csv_path = None
         self.scan_limit = 0  # Worker_Monitor stops after this many scans; 0 runs until Stop.
         self.ranges_file = MONITOR_LIMITS_INI
@@ -119,8 +120,11 @@ class tab_monitor:
         text = self.lineEdit_csv_directory.text().strip()
         return Path(text).expanduser().resolve() if text else Path(__file__).resolve().parent / 'output'
 
-    def new_csv_path(self):
-        return self.csv_directory() / f'monitor_{datetime.now():%Y%m%d_%H%M%S_%f}.csv'
+    def new_csv_path(self, *, capture_run_number=None, capture_threshold_code=None):
+        capture_part = ''
+        if capture_run_number is not None:
+            capture_part = f'run{int(capture_run_number):05d}_vth{capture_threshold_code}_'
+        return self.csv_directory() / f'monitor_{capture_part}{datetime.now():%Y%m%d_%H%M%S_%f}.csv'
 
     def get_csv_filename(self):
         if self.csv_path is None:
@@ -167,46 +171,14 @@ class tab_monitor:
         self.csm._set_monitor_inputs_enabled(not running)
         self.mezz.pushButton_SCA_start.setEnabled(not running)
         self.csm.pushButton_CSM_start.setEnabled(not running)
-        self.start_button.setEnabled(not running)
+        self._update_start_buttons()
         self.stop_button.setEnabled(running)
         self._update_sources()
 
     def start(self):
-        if self.worker is not None:
-            return
-        error = None
-        if not (self.checkBox_monitor_mezz.isChecked() or self.checkBox_monitor_csm.isChecked()):
-            error = 'Select Mezz monitoring, CSM monitoring, or both.'
-        elif self.checkBox_monitor_mezz.isChecked() and '1' not in self.mezz.mezz_enable:
-            error = 'Select at least one mezzanine, or uncheck Monitor mezzanines.'
-        elif self.checkBox_monitor_csm.isChecked() and not any(box.isChecked() for box in self.csm.checkbox_list):
-            error = 'Select at least one CSM, or uncheck Monitor CSMs.'
-        if error:
-            QtWidgets.QMessageBox.information(self.parent, 'Monitoring selection', error)
-            return
-        self.csv_path = self.new_csv_path()
-        self._sync_csv_path()
-        self.csm._prepare_monitor_limits()
-        try:
-            self.worker = Worker_Monitor(self)
-        except Exception as exc:
-            QtWidgets.QMessageBox.warning(self.parent, 'Cannot start monitoring', str(exc))
-            return
-        self.thread = QtCore.QThread(self.parent)
-        self.worker.moveToThread(self.thread)
-        if self.worker.csm_reader is not None:
-            self.csm._monitor_values = self.worker.csm_reader.display_values
-        self.thread.started.connect(self.worker.run)
-        self.worker.message_out.connect(self._message)
-        self.worker.finished.connect(self.thread.quit)
-        self.worker.finished.connect(self.worker.deleteLater)
-        self.thread.finished.connect(self._finished)
-        self.thread.finished.connect(self.thread.deleteLater)
-        self._set_running(True)
-        self._show_csv_path()
-        self.status.setText('Starting…')
-        self.timer.start()
-        self.thread.start()
+        if self._activity_locks:
+            return False
+        return self._start()
 
     def stop(self):
         if self.worker is not None:
@@ -318,3 +290,75 @@ class tab_monitor:
         self.csm._custom_monitor_limits.update(csm_limits)
         self.ranges_file = path
         self.status.setText(f'Ranges loaded: {path.name}')
+
+
+    def start_problem(self):
+        if self.worker is not None:
+            return 'The combined monitor is already running.'
+        if any(
+            getattr(getattr(controller, '_live_selector_dialog', None), '_live_controller', None)
+            is not None for controller in (self.mezz, self.csm)
+        ):
+            return 'Close the live monitor windows before starting a combined run.'
+        if not (self.checkBox_monitor_mezz.isChecked() or self.checkBox_monitor_csm.isChecked()):
+            return 'Select Mezz monitoring, CSM monitoring, or both.'
+        if self.checkBox_monitor_mezz.isChecked() and '1' not in self.mezz.mezz_enable:
+            return 'Select at least one mezzanine, or uncheck Monitor mezzanines.'
+        if self.checkBox_monitor_csm.isChecked() and not any(box.isChecked() for box in self.csm.checkbox_list):
+            return 'Select at least one CSM, or uncheck Monitor CSMs.'
+        return None
+
+
+
+    def start_for_capture(self, run_number, threshold_code):
+        return self._start(capture_run_number=run_number, capture_threshold_code=threshold_code)
+
+
+
+    def _start(self, *, capture_run_number=None, capture_threshold_code=None):
+        error = self.start_problem()
+        if error:
+            QtWidgets.QMessageBox.information(self.parent, 'Monitoring selection', error)
+            return False
+        self.csv_path = self.new_csv_path(
+            capture_run_number=capture_run_number,
+            capture_threshold_code=capture_threshold_code,
+        )
+        self._sync_csv_path()
+        self.csm._prepare_monitor_limits()
+        try:
+            self.worker = Worker_Monitor(self)
+        except Exception as exc:
+            QtWidgets.QMessageBox.warning(self.parent, 'Cannot start monitoring', str(exc))
+            return False
+        self.thread = QtCore.QThread(self.parent)
+        self.worker.moveToThread(self.thread)
+        if self.worker.csm_reader is not None:
+            self.csm._monitor_values = self.worker.csm_reader.display_values
+        self.thread.started.connect(self.worker.run)
+        self.worker.message_out.connect(self._message)
+        self.worker.finished.connect(self.thread.quit)
+        self.worker.finished.connect(self.worker.deleteLater)
+        self.thread.finished.connect(self._finished)
+        self.thread.finished.connect(self.thread.deleteLater)
+        self._set_running(True)
+        self._show_csv_path()
+        self.status.setText('Starting…')
+        self.timer.start()
+        self.thread.start()
+        return True
+
+
+
+    def set_activity_locked(self, reason, locked):
+        """Freeze manual monitor starts while another DAQ activity owns the hardware."""
+        if locked:
+            self._activity_locks.add(str(reason))
+        else:
+            self._activity_locks.discard(str(reason))
+        self._update_start_buttons()
+
+
+
+    def _update_start_buttons(self):
+        self.start_button.setEnabled(self.worker is None and not self._activity_locks)
