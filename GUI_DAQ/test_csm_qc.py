@@ -897,6 +897,13 @@ class MonitorCheckTests(unittest.TestCase):
         self.assertEqual([csm_qc.allowed_bad_scans(n) for n in (1, 5, 10, 14, 15, 20, 100)],
                          [2, 2, 2, 2, 3, 4, 20])
 
+    def test_qc_ranges(self):
+        self.assertEqual(csm_qc.monitor_qc_range("CSM0_Mezz3_AVDD_display_V"), (0.5, 5.0))
+        self.assertEqual(csm_qc.monitor_qc_range("CSM0_lpGBT_master_117_VSSA_display_V"), (-0.5, 0.5))
+        self.assertEqual(csm_qc.monitor_qc_range("CSM0_lpGBT_slave_115_VREF_display_V"), (0.25, 1.0))
+        self.assertEqual(csm_qc.monitor_qc_range("CSM0_lpGBT_slave_115_VTRX_Temp_display_C"), (10.0, 80.0))
+        self.assertIsNone(csm_qc.monitor_qc_range("CSM0_Something_display_A"))
+
     def test_detrended_rms(self):
         self.assertEqual(csm_qc.detrended_rms([1.0, 2.0]), 0.0)
         self.assertAlmostEqual(csm_qc.detrended_rms([3.0 + 0.5 * x for x in range(20)]), 0.0)
@@ -950,16 +957,27 @@ class MonitorTests(unittest.TestCase):
 
     def test_a_few_bad_scans_are_flagged_not_failed(self):
         sim = Sim(self)
-        sim.monitor.avdd = ["3.4", "NA", "", "5.699"] + ["3.0"] * 16  # 4 of 20 bad: allowed
+        sim.monitor.avdd = ["9.0", "NA", "", "5.699"] + ["3.0"] * 16  # 4 of 20 bad: allowed
         self.assertEqual(sim.drive()[0], "PASS")
         flags = " ".join(sim.summary()["flags"])
         self.assertIn("CSM0_Mezz0_AVDD V: 4/20 scans bad, within the allowance", flags)
-        self.assertIn("2 outside 2.9 to 3.1 (seen 3.4 to 5.699)", flags)
+        self.assertIn("2 abnormal, outside 0.5 to 5 (seen 5.699 to 9)", flags)
         self.assertIn("2 without a valid reading", flags)
+
+    def test_rail_a_little_off_passes_with_a_note(self):
+        # CSM0762 (2026-12-03): mezzanine AVDD 2.64 to 2.83 V, below the Monitor page's 2.9 V.
+        sim = Sim(self)
+        sim.monitor.avdd = "2.641"
+        sim.monitor.temp = "55"
+        self.assertEqual(sim.drive()[0], "PASS")
+        flags = " ".join(sim.summary()["flags"])
+        self.assertIn("CSM0_Mezz0_AVDD V: 20/20 scans outside the Monitor page limits 2.9 to 3.1 "
+                      "(seen 2.641 to 2.641); not a QC failure", flags)
+        self.assertIn("CSM0_SCA_Temp C: 20/20 scans outside the Monitor page limits 0 to 50", flags)
 
     def test_too_many_bad_scans_fail(self):
         sim = Sim(self)
-        sim.monitor.avdd = ["NA"] * 3 + ["3.4"] * 2 + ["3.0"] * 15  # 5 of 20 bad
+        sim.monitor.avdd = ["NA"] * 3 + ["0.1"] * 2 + ["3.0"] * 15  # 5 of 20 bad
         verdict, reason, _folder = sim.drive()
         self.assertEqual(verdict, "FAIL")
         self.assertIn("Monitoring readings failed: CSM0_Mezz0_AVDD V: 5/20 scans bad, 4 allowed", reason)
@@ -971,7 +989,7 @@ class MonitorTests(unittest.TestCase):
         verdict, reason, _folder = sim.drive()
         self.assertEqual(verdict, "FAIL")
         self.assertIn("20/20 scans bad", reason)
-        self.assertIn("20 outside 2.9 to 3.1 (seen 5.699 to 5.699)", reason)
+        self.assertIn("20 abnormal, outside 0.5 to 5 (seen 5.699 to 5.699)", reason)
         text = (Path(_folder) / "qc_summary.txt").read_text(encoding="utf-8")
         self.assertIn("Monitoring problems:", text)
         self.assertIn("CSM0_Mezz0_AVDD V", text)
@@ -984,12 +1002,25 @@ class MonitorTests(unittest.TestCase):
         self.assertIn("CSM0_SCA_Temp C: 20/20 scans bad", reason)
         self.assertIn("20 without a valid reading", reason)
 
-    def test_noisy_reading_fails(self):
+    def test_dead_temperature_sensor_fails(self):
+        # The batch5 runs: SCA0 temperature read -155.143 C on every scan.
         sim = Sim(self)
-        sim.monitor.avdd = ["2.95", "3.05"] * 10  # In range, but 50 mV RMS
+        sim.monitor.temp = "-155.143"
         verdict, reason, _folder = sim.drive()
         self.assertEqual(verdict, "FAIL")
-        self.assertIn("CSM0_Mezz0_AVDD V: noise 0.0498 V RMS around the trend, limit 0.02 V", reason)
+        self.assertIn("CSM0_SCA_Temp C: 20/20 scans bad, 4 allowed (20 abnormal, outside 10 to 80", reason)
+
+    def test_noisy_reading_fails(self):
+        sim = Sim(self)
+        sim.monitor.avdd = ["2.9", "3.1"] * 10  # In range, but 100 mV RMS
+        verdict, reason, _folder = sim.drive()
+        self.assertEqual(verdict, "FAIL")
+        self.assertRegex(reason, r"CSM0_Mezz0_AVDD V: noise 0\.099\d V RMS around the trend, limit 0\.05 V")
+
+    def test_small_noise_passes(self):
+        sim = Sim(self)
+        sim.monitor.avdd = ["2.98", "3.02"] * 10  # 20 mV RMS
+        self.assertEqual(sim.drive()[0], "PASS")
 
     def test_warm_up_drift_is_not_noise(self):
         sim = Sim(self)

@@ -102,9 +102,12 @@ names them. The spectra run uses the Ethernet Capture page's
 registers are written; the operator's profile comes back afterwards) and fails
 when any detected TDC has no hits in its ADC plot. Monitoring scans every 3 s. Each reading (mezzanine, SCA and lpGBT voltages and
 temperatures) fails the QC when more than 20 % of its scans (at least 2) are bad,
-meaning empty or outside the Monitor page limits, or when its noise around a
-straight-line fit exceeds 20 mV or 2 °C (warm-up drift is not counted). Fewer
-bad scans are only flagged. The temperature limits start at 10 °C. PRBS or D-line errors clear the
+meaning empty or abnormal, or when its noise around a straight-line fit exceeds
+50 mV or 5 °C (warm-up drift is not counted). Abnormal is deliberately wide, to
+catch dead or stuck sensors: voltages outside 0.5 to 5 V (VSSA −0.5 to 0.5 V,
+VREF 0.25 to 1 V) and temperatures outside 10 to 80 °C (`MONITOR_QC_RANGES` in
+`csm_qc.py`). Readings outside the Monitor page limits but inside those ranges,
+and fewer bad scans, are only noted in the report. PRBS or D-line errors clear the
 count and the measurement starts again, up to 3 times, before the step fails. `PRBS_LINE_RATE_BPS` in `csm_qc.py` is 12.8e9 as the
 QC procedure specifies; the transceivers themselves run at 10.24 Gb/s.
 

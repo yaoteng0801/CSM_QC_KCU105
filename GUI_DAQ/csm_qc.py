@@ -64,13 +64,19 @@ MONITOR_INTERVAL_S = 3.0
 MONITOR_SCANS = 20  # Default; the operator sets it on the QC page.
 MONITOR_TIMEOUT_S = 1800.0
 MONITOR_TIMEOUT_PER_SCAN_S = 90.0  # Longer runs get this much time per scan.
-# A reading fails the monitoring step when more of its scans are bad (empty, or outside the
-# Monitor page limits) than this allows: 20 % of the scans, and never fewer than 2.
+# A reading fails the monitoring step when more of its scans are bad (empty, or abnormal: outside
+# MONITOR_QC_RANGES) than this allows: 20 % of the scans, and never fewer than 2. The ranges are
+# deliberately wide; they catch dead or stuck sensors (the mezzanine ADC sticks at 5.699 V and
+# 149.951 C, a dead SCA sensor reads -155 C), not a rail a little off nominal. Readings outside the
+# Monitor page limits but inside these ranges are only noted in the report.
 MONITOR_BAD_SCAN_FRACTION = 0.20
 MONITOR_MIN_BAD_SCANS = 2
+MONITOR_QC_RANGES = {"V": (0.5, 5.0), "C": (10.0, 80.0)}
+# Readings that sit near 0 V by design, by the name before the unit.
+MONITOR_QC_RANGE_OVERRIDES = {"VSSA": (-0.5, 0.5), "VREF": (0.25, 1.0)}
 # Noise limit per unit: RMS of the good scans around a straight-line fit, so that warm-up drift
 # does not count. Healthy CSMs (Nov 2026): at most 2.3 mV and 0.37 C.
-MONITOR_NOISE_LIMITS = {"V": 0.020, "C": 2.0}
+MONITOR_NOISE_LIMITS = {"V": 0.050, "C": 5.0}
 CAPTURE_MIN_S, CAPTURE_MAX_S = 30.0, 60.0  # Defaults for the spectra run.
 CAPTURE_MIN_TRIGGERS = 20
 # The spectra run uses the Ethernet Capture page's "Triggered_internal" profile
@@ -186,12 +192,22 @@ def detrended_rms(values):
     return math.sqrt(sum(r * r for r in residuals) / count)
 
 
+def monitor_qc_range(column):
+    """The range outside which a scan of this CSV column counts as abnormal, or None."""
+    reading, unit = column.rsplit("_display_", 1)
+    name = reading.rsplit("_", 1)[-1]
+    if unit == "V" and name in MONITOR_QC_RANGE_OVERRIDES:
+        return MONITOR_QC_RANGE_OVERRIDES[name]
+    return MONITOR_QC_RANGES.get(unit)
+
+
 def check_monitor_csv(csv_path, mezz_limits, csm_metrics, csm_limits):
     """Check every reading of a monitoring run.
 
     Returns (problems, flags, stats). A problem fails the QC: more bad scans (empty, or outside
-    the Monitor page limits) than allowed_bad_scans() allows, or noise above
-    MONITOR_NOISE_LIMITS. Flags note bad scans that stayed within the allowance.
+    monitor_qc_range()) than allowed_bad_scans() allows, or noise above MONITOR_NOISE_LIMITS.
+    Flags note bad scans that stayed within the allowance and readings outside the Monitor page
+    limits (mezz_limits, csm_limits); those do not fail the QC.
     """
     limits = {column: csm_limits.get(key) for key, _name, _unit, column in csm_metrics}
     with open(csv_path, newline="") as stream:
@@ -201,10 +217,11 @@ def check_monitor_csv(csv_path, mezz_limits, csm_metrics, csm_limits):
     for column in (rows[0] if rows else ()):
         if "_display_" not in column:
             continue
-        bounds = limits.get(column)
+        page_bounds = limits.get(column)
         match = re.search(r"_Mezz\d+_(\w+?)_display_", column)
         if match:
-            bounds = mezz_limits.get(match.group(1))
+            page_bounds = mezz_limits.get(match.group(1))
+        bounds = monitor_qc_range(column)
         unit = column.rsplit("_display_", 1)[1]
         good, outside = [], []
         unreadable = 0
@@ -221,9 +238,15 @@ def check_monitor_csv(csv_path, mezz_limits, csm_metrics, csm_limits):
                 good.append(value)
         name = column.replace("_display_", " ")
         bad = unreadable + len(outside)
+        off_page = [value for value in good if page_bounds is not None
+                    and not page_bounds[0] <= value <= page_bounds[1]]
+        if off_page:
+            flags.append(f"{name}: {len(off_page)}/{len(rows)} scans outside the Monitor page "
+                         f"limits {page_bounds[0]:g} to {page_bounds[1]:g} (seen "
+                         f"{min(off_page):g} to {max(off_page):g}); not a QC failure")
         parts = []
         if outside:
-            parts.append(f"{len(outside)} outside {bounds[0]:g} to {bounds[1]:g} "
+            parts.append(f"{len(outside)} abnormal, outside {bounds[0]:g} to {bounds[1]:g} "
                          f"(seen {min(outside):g} to {max(outside):g})")
         if unreadable:
             parts.append(f"{unreadable} without a valid reading")
