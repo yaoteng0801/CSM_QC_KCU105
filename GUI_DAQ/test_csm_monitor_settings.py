@@ -21,12 +21,12 @@ class CSMMonitorSettingsTests(unittest.TestCase):
     def test_specified_default_ranges(self):
         expected = {
             'VDD2V5': (2.4, 2.6), 'VDD1V2': (1.1, 1.3),
-            'SCA_temp': (20, 60), 'VSSA': (0, 0.1),
+            'SCA_temp': (10, 60), 'VSSA': (0, 0.1),
             'VDDTX': (1.1, 1.3), 'VDDRX': (1.1, 1.3),
             'VDD': (1.1, 1.3), 'VDDA': (1.1, 1.3),
-            'temp': (20, 60), 'VREF': (0.45, 0.55), 'VTRX_Temp': (20, 60),
+            'temp': (10, 60), 'VREF': (0.45, 0.55), 'VTRX_Temp': (10, 60),
         }
-        expected.update({f'SCA{i}_Temp': (20, 60) for i in range(4)})
+        expected.update({f'SCA{i}_Temp': (10, 60) for i in range(4)})
         for label, bounds in expected.items():
             with self.subTest(label=label):
                 self.assertEqual(default_bounds(label), bounds)

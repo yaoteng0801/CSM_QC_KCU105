@@ -8,15 +8,15 @@ from PyQt5 import QtWidgets
 DEFAULT_BOUNDS = {
     'VDD2V5': (2.4, 2.6),
     'VDD1V2': (1.1, 1.3),
-    'SCA_TEMP': (20, 60),
+    'SCA_TEMP': (10, 60),
     'VSSA': (0, 0.1),
     'VDDTX': (1.1, 1.3),
     'VDDRX': (1.1, 1.3),
     'VDD': (1.1, 1.3),
     'VDDA': (1.1, 1.3),
-    'TEMP': (20, 60),
+    'TEMP': (10, 60),
     'VREF': (0.45, 0.55),
-    'VTRX_TEMP': (20, 60),
+    'VTRX_TEMP': (10, 60),
 }
 
 

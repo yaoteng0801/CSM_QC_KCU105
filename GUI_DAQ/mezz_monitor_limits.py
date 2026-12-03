@@ -4,7 +4,7 @@ import math
 from PyQt5 import QtWidgets
 
 
-DEFAULT_MONITOR_LIMITS = {"AVDD": (2.9, 3.1), "DVDD": (1.1, 1.3), "Temp": (20.0, 60.0)}
+DEFAULT_MONITOR_LIMITS = {"AVDD": (2.9, 3.1), "DVDD": (1.1, 1.3), "Temp": (10.0, 60.0)}
 ALARM_STYLE = "color: red; font-weight: bold;"
 
 

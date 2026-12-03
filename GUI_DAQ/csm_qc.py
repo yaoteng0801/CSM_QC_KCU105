@@ -10,6 +10,7 @@ for as long as the matching button does.
 import csv
 import datetime as dt
 import json
+import math
 import os
 import re
 import sys
@@ -63,6 +64,13 @@ MONITOR_INTERVAL_S = 3.0
 MONITOR_SCANS = 20  # Default; the operator sets it on the QC page.
 MONITOR_TIMEOUT_S = 1800.0
 MONITOR_TIMEOUT_PER_SCAN_S = 90.0  # Longer runs get this much time per scan.
+# A reading fails the monitoring step when more of its scans are bad (empty, or outside the
+# Monitor page limits) than this allows: 20 % of the scans, and never fewer than 2.
+MONITOR_BAD_SCAN_FRACTION = 0.20
+MONITOR_MIN_BAD_SCANS = 2
+# Noise limit per unit: RMS of the good scans around a straight-line fit, so that warm-up drift
+# does not count. Healthy CSMs (Nov 2026): at most 2.3 mV and 0.37 C.
+MONITOR_NOISE_LIMITS = {"V": 0.020, "C": 2.0}
 CAPTURE_MIN_S, CAPTURE_MAX_S = 30.0, 60.0  # Defaults for the spectra run.
 CAPTURE_MIN_TRIGGERS = 20
 # The spectra run uses the Ethernet Capture page's "Triggered_internal" profile
@@ -161,12 +169,35 @@ def create_run_folder(settings, now):
             folder = f"{base}_{suffix}"
 
 
-def monitor_flags(csv_path, mezz_limits, csm_metrics, csm_limits):
-    """List out-of-range and unreadable monitor values; they do not fail the QC."""
+def allowed_bad_scans(scans):
+    return max(MONITOR_MIN_BAD_SCANS, int(scans * MONITOR_BAD_SCAN_FRACTION))
+
+
+def detrended_rms(values):
+    """RMS of values around their least-squares straight line (scan number on the x axis)."""
+    count = len(values)
+    if count < 3:
+        return 0.0
+    mean_x = (count - 1) / 2.0
+    mean_y = sum(values) / count
+    sxx = sum((x - mean_x) ** 2 for x in range(count))
+    slope = sum((x - mean_x) * (y - mean_y) for x, y in enumerate(values)) / sxx
+    residuals = [y - mean_y - slope * (x - mean_x) for x, y in enumerate(values)]
+    return math.sqrt(sum(r * r for r in residuals) / count)
+
+
+def check_monitor_csv(csv_path, mezz_limits, csm_metrics, csm_limits):
+    """Check every reading of a monitoring run.
+
+    Returns (problems, flags, stats). A problem fails the QC: more bad scans (empty, or outside
+    the Monitor page limits) than allowed_bad_scans() allows, or noise above
+    MONITOR_NOISE_LIMITS. Flags note bad scans that stayed within the allowance.
+    """
     limits = {column: csm_limits.get(key) for key, _name, _unit, column in csm_metrics}
     with open(csv_path, newline="") as stream:
         rows = list(csv.DictReader(stream))
-    flags = []
+    problems, flags, stats = [], [], {}
+    allowance = allowed_bad_scans(len(rows))
     for column in (rows[0] if rows else ()):
         if "_display_" not in column:
             continue
@@ -174,25 +205,46 @@ def monitor_flags(csv_path, mezz_limits, csm_metrics, csm_limits):
         match = re.search(r"_Mezz\d+_(\w+?)_display_", column)
         if match:
             bounds = mezz_limits.get(match.group(1))
-        out_of_range = unreadable = 0
-        worst = []
+        unit = column.rsplit("_display_", 1)[1]
+        good, outside = [], []
+        unreadable = 0
         for row in rows:
             try:
                 value = float(row[column])
             except (TypeError, ValueError):
+                value = math.nan
+            if not math.isfinite(value):
                 unreadable += 1
-                continue
-            if bounds is not None and not bounds[0] <= value <= bounds[1]:
-                out_of_range += 1
-                worst.append(value)
+            elif bounds is not None and not bounds[0] <= value <= bounds[1]:
+                outside.append(value)
+            else:
+                good.append(value)
         name = column.replace("_display_", " ")
-        if out_of_range:
-            flags.append(f"{name}: {out_of_range}/{len(rows)} scans outside "
-                         f"{bounds[0]:g} to {bounds[1]:g} "
-                         f"(seen {min(worst):g} to {max(worst):g})")
+        bad = unreadable + len(outside)
+        parts = []
+        if outside:
+            parts.append(f"{len(outside)} outside {bounds[0]:g} to {bounds[1]:g} "
+                         f"(seen {min(outside):g} to {max(outside):g})")
         if unreadable:
-            flags.append(f"{name}: {unreadable}/{len(rows)} scans had no valid reading")
-    return flags
+            parts.append(f"{unreadable} without a valid reading")
+        noise = detrended_rms(good)
+        noise_limit = MONITOR_NOISE_LIMITS.get(unit)
+        stats[name] = {
+            "good_scans": len(good), "bad_scans": bad,
+            "median": round(sorted(good)[len(good) // 2], 4) if good else None,
+            "noise_rms": round(noise, 4),
+        }
+        if bad > allowance:
+            problems.append(f"{name}: {bad}/{len(rows)} scans bad, {allowance} allowed "
+                            f"({'; '.join(parts)})")
+            continue
+        if bad:
+            flags.append(f"{name}: {bad}/{len(rows)} scans bad, within the allowance "
+                         f"({'; '.join(parts)})")
+        if noise_limit is not None and noise > noise_limit:
+            problems.append(f"{name}: noise {noise:.3g} {unit} RMS around the trend, "
+                            f"limit {noise_limit:g} {unit}")
+    return problems, flags, stats
 
 
 class QcHardware:
@@ -812,6 +864,7 @@ class CsmQcRun:
             return "skipped"
         scans_wanted = self.settings.monitor_scans
         monitor = self.tabs.monitor
+        self.results.pop("monitor_problems", None)  # From an earlier attempt.
         saved_interval = monitor.interval.value()
         saved_folder = monitor.lineEdit_csv_directory.text()
         saved_mezz = monitor.checkBox_monitor_mezz.isChecked()
@@ -855,10 +908,17 @@ class CsmQcRun:
             self.flags.append("The monitoring plot was not saved.")
         self.results["monitor_csv"] = os.path.basename(csv_path)
         self.results["monitor_scans"] = scans
-        self.flags.extend(monitor_flags(
+        problems, flags, stats = check_monitor_csv(
             csv_path, monitor.mezz.get_monitor_limits(),
-            monitor.csm._monitor_metrics(), monitor.csm._monitor_limits))
+            monitor.csm._monitor_metrics(), monitor.csm._monitor_limits)
+        self.results["monitor_readings"] = stats
+        self.flags.extend(flags)
         self._run_restores()
+        if problems:
+            self.results["monitor_problems"] = problems
+            shown = "; ".join(problems[:4])
+            more = f"; and {len(problems) - 4} more (see the report)" if len(problems) > 4 else ""
+            raise QcFailure(f"Monitoring readings failed: {shown}{more}")
 
     # ----------------------------------------------------------------- step 9
     def _on_snapshot(self, snapshot):
@@ -1073,7 +1133,17 @@ class CsmQcRun:
                          + (f" ({step['seconds']} s)" if "seconds" in step else "")
                          + (f", {attempts} attempts" if attempts > 1 else ""))
             lines += [f"           failed attempt: {reason}" for reason in step.get("failed_attempts", [])]
+        problems = self.results.get("monitor_problems")
+        if problems:
+            lines += ["", "Monitoring problems:"] + [f"  {problem}" for problem in problems]
         lines += ["", "Flagged, not failed:"] + [f"  {flag}" for flag in self.flags or ["none"]]
-        lines += ["", "Results:"] + [f"  {key}: {value}" for key, value in self.results.items()]
+        lines += ["", "Results:"] + [f"  {key}: {value}" for key, value in self.results.items()
+                                     if key not in ("monitor_problems", "monitor_readings")]
+        readings = self.results.get("monitor_readings")
+        if readings:
+            lines += ["", "Monitoring readings (good/bad scans, median, noise RMS around the trend):"]
+            lines += [f"  {name:45} {r['good_scans']:3}/{r['bad_scans']:<3} "
+                      f"{'-' if r['median'] is None else format(r['median'], 'g'):>10} {r['noise_rms']:g}"
+                      for name, r in readings.items()]
         with open(os.path.join(self.folder, "qc_summary.txt"), "w", encoding="utf-8") as stream:
             stream.write("\n".join(lines) + "\n")

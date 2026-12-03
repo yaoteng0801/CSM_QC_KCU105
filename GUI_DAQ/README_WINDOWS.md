@@ -100,7 +100,11 @@ read SKIPPED in the report, with the reason ("skipped by the operator" or
 names them. The spectra run uses the Ethernet Capture page's
 **Triggered_internal** profile (selected through the page, so its run-mode
 registers are written; the operator's profile comes back afterwards) and fails
-when any detected TDC has no hits in its ADC plot. Monitoring scans every 3 s. PRBS or D-line errors clear the
+when any detected TDC has no hits in its ADC plot. Monitoring scans every 3 s. Each reading (mezzanine, SCA and lpGBT voltages and
+temperatures) fails the QC when more than 20 % of its scans (at least 2) are bad,
+meaning empty or outside the Monitor page limits, or when its noise around a
+straight-line fit exceeds 20 mV or 2 °C (warm-up drift is not counted). Fewer
+bad scans are only flagged. The temperature limits start at 10 °C. PRBS or D-line errors clear the
 count and the measurement starts again, up to 3 times, before the step fails. `PRBS_LINE_RATE_BPS` in `csm_qc.py` is 12.8e9 as the
 QC procedure specifies; the transceivers themselves run at 10.24 Gb/s.
 
@@ -135,6 +139,31 @@ settings only" for the external-trigger editor and the FPGA ignores writes to
 
 3. On the **Ethernet Capture** tab select the adapter cabled to the KCU105
    (for the 1000BASE-T link: a gigabit NIC, no IP configuration needed).
+
+## lpGBT temperature calibration
+
+The lpGBT internal temperature sensor (the `Temp` reading of the master and
+slave lpGBT on the Monitor page and in the CSM live window) is calibrated per
+chip. Put CERN's calibration data, `lpgbt_calibration.db` or
+`lpgbt_calibration.csv` (the same data; the `.db` looks up faster), in
+`GUI_DAQ`, or set `LPGBT_CALIBRATION_FILE` to its path. The files are 185 to
+220 MB, so they are not in git (`.gitignore`); copy them to each PC.
+
+`lpgbt_calibration.py` follows CERN's `lpgbt_control_lib`
+(`lpgbt_calibrated.py`). The reader reads each lpGBT's chip ID once and looks it
+up. The first scan estimates the temperature with VREF at its 0 °C tuning code.
+VREF is then tuned to 1 V for the latest temperature
+(`VREFTUNE = VREF_SLOPE·T + VREF_OFFSET`). Each reading is the calibrated ADC
+voltage at gain x2 times `TEMPERATURE_SLOPE` plus `TEMPERATURE_OFFSET`, and it
+retunes VREF for the next scan. The log shows `CHIPID ...: per-chip temperature
+calibration`. A chip that is not in the file, an unreadable chip ID, or a
+missing file gives `average temperature calibration` (the mean over all chips)
+instead. A reading outside −60 to 150 °C is shown but not used for tuning.
+
+VREF used to be left at code 128. Now that it is tuned to 1 V, the other lpGBT
+ADC readings (VDD monitors, VTRx thermistor), whose conversions assume
+VREF = 1 V, shift slightly towards their true values. Those conversions are
+not yet calibrated per chip.
 
 ## Limits
 

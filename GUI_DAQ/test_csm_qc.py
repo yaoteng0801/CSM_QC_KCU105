@@ -5,6 +5,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import csv
 import datetime as dt
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -268,7 +269,8 @@ class Monitor:
         self.csv_path = None
         self.scan_limit = 0
         self.rows = 20
-        self.avdd = "3.0"
+        self.avdd = "3.0"  # One value for every scan, or a list with one value per scan.
+        self.temp = "30"
         self.seen_interval = self.seen_limit = None
 
     @property
@@ -284,7 +286,9 @@ class Monitor:
             writer = csv.writer(stream)
             writer.writerow(["timestamp", "scan", "CSM0_Mezz0_AVDD_display_V", "CSM0_SCA_Temp_display_C"])
             for scan in range(self.rows):
-                writer.writerow(["t", scan + 1, self.avdd, "30"])
+                avdd = self.avdd[scan] if isinstance(self.avdd, list) else self.avdd
+                temp = self.temp[scan] if isinstance(self.temp, list) else self.temp
+                writer.writerow(["t", scan + 1, avdd, temp])
 
     def stop(self):
         self.end_time = None
@@ -888,6 +892,54 @@ class DlineBerTests(unittest.TestCase):
         self.assertIn("TDC 2 dline1 stopped", reason)
 
 
+class MonitorCheckTests(unittest.TestCase):
+    def test_allowance_is_20_percent_and_at_least_2(self):
+        self.assertEqual([csm_qc.allowed_bad_scans(n) for n in (1, 5, 10, 14, 15, 20, 100)],
+                         [2, 2, 2, 2, 3, 4, 20])
+
+    def test_detrended_rms(self):
+        self.assertEqual(csm_qc.detrended_rms([1.0, 2.0]), 0.0)
+        self.assertAlmostEqual(csm_qc.detrended_rms([3.0 + 0.5 * x for x in range(20)]), 0.0)
+        self.assertAlmostEqual(csm_qc.detrended_rms([1.0, -1.0] * 10), 1.0, places=2)
+
+    def test_check_without_limits_still_counts_empty_scans(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "monitor.csv"
+            lines = ["scan,CSM0_lpGBT_master_115_VDD_display_V"] + [f"{n},NA" for n in range(20)]
+            path.write_text("\n".join(lines) + "\n")
+            problems, flags, stats = csm_qc.check_monitor_csv(path, {}, [], {})
+        self.assertEqual(len(problems), 1)
+        self.assertIn("20/20 scans bad", problems[0])
+        self.assertEqual(stats["CSM0_lpGBT_master_115_VDD V"]["median"], None)
+
+    @unittest.skipUnless(
+        sorted(Path(__file__).resolve().parent.parent.glob("results/CSM0292/*/*/monitor_*.csv"))
+        and sorted(Path(__file__).resolve().parent.parent.glob("results/CSMbatch5/*/202612011247/monitor_*.csv")),
+        "no real monitoring runs in results/")
+    def test_real_runs(self):
+        from mezz_monitor_limits import DEFAULT_MONITOR_LIMITS
+        from csm_monitor_limits import default_bounds
+        root = Path(__file__).resolve().parent.parent / "results"
+
+        def check(path):
+            with open(path, newline="") as stream:
+                columns = next(csv.reader(stream))
+            metrics, limits = [], {}
+            for index, column in enumerate(c for c in columns if "_display_" in c and "_Mezz" not in c):
+                label = re.match(r"CSM\d_(?:SCA|lpGBT_[a-z]+_\d+)_(.+)_display_", column).group(1)
+                metrics.append(((index,), label, "", column))
+                limits[(index,)] = default_bounds(label)
+            return csm_qc.check_monitor_csv(path, DEFAULT_MONITOR_LIMITS, metrics, limits)
+
+        for path in sorted(root.glob("CSM0*/*/*/monitor_*.csv")):
+            problems, _flags, _stats = check(path)
+            self.assertEqual(problems, [], path)
+        problems, _flags, _stats = check(sorted(root.glob("CSMbatch5/*/202612011247/monitor_*.csv"))[0])
+        failing = {problem.split(":")[0] for problem in problems}
+        self.assertEqual(failing, {"CSM0_Mezz0_AVDD V", "CSM0_Mezz0_DVDD V", "CSM0_Mezz0_Temp C",
+                                   "CSM0_SCA_SCA0_Temp C"})
+
+
 class MonitorTests(unittest.TestCase):
     def test_runs_twenty_scans_every_three_seconds_in_the_run_folder(self):
         sim = Sim(self)
@@ -896,18 +948,56 @@ class MonitorTests(unittest.TestCase):
         self.assertTrue((Path(folder) / "monitor_1.csv").is_file())
         self.assertFalse(sim.monitor.csm.checkbox_list[1].isChecked())
 
-    def test_out_of_range_is_flagged_not_failed(self):
+    def test_a_few_bad_scans_are_flagged_not_failed(self):
         sim = Sim(self)
-        sim.monitor.avdd = "3.4"
+        sim.monitor.avdd = ["3.4", "NA", "", "5.699"] + ["3.0"] * 16  # 4 of 20 bad: allowed
         self.assertEqual(sim.drive()[0], "PASS")
-        flags = sim.summary()["flags"]
-        self.assertTrue(any("Mezz0_AVDD" in flag and "20/20" in flag for flag in flags), flags)
+        flags = " ".join(sim.summary()["flags"])
+        self.assertIn("CSM0_Mezz0_AVDD V: 4/20 scans bad, within the allowance", flags)
+        self.assertIn("2 outside 2.9 to 3.1 (seen 3.4 to 5.699)", flags)
+        self.assertIn("2 without a valid reading", flags)
 
-    def test_unreadable_values_are_flagged_not_failed(self):
+    def test_too_many_bad_scans_fail(self):
         sim = Sim(self)
-        sim.monitor.avdd = "NA"
+        sim.monitor.avdd = ["NA"] * 3 + ["3.4"] * 2 + ["3.0"] * 15  # 5 of 20 bad
+        verdict, reason, _folder = sim.drive()
+        self.assertEqual(verdict, "FAIL")
+        self.assertIn("Monitoring readings failed: CSM0_Mezz0_AVDD V: 5/20 scans bad, 4 allowed", reason)
+
+    def test_full_scale_reading_fails(self):
+        # The batch5 runs: Mezz0 AVDD read 5.699 V (ADC full scale) on every scan.
+        sim = Sim(self)
+        sim.monitor.avdd = "5.699"
+        verdict, reason, _folder = sim.drive()
+        self.assertEqual(verdict, "FAIL")
+        self.assertIn("20/20 scans bad", reason)
+        self.assertIn("20 outside 2.9 to 3.1 (seen 5.699 to 5.699)", reason)
+        text = (Path(_folder) / "qc_summary.txt").read_text(encoding="utf-8")
+        self.assertIn("Monitoring problems:", text)
+        self.assertIn("CSM0_Mezz0_AVDD V", text)
+
+    def test_empty_readout_on_every_scan_fails(self):
+        sim = Sim(self)
+        sim.monitor.temp = "NA"
+        verdict, reason, _folder = sim.drive()
+        self.assertEqual(verdict, "FAIL")
+        self.assertIn("CSM0_SCA_Temp C: 20/20 scans bad", reason)
+        self.assertIn("20 without a valid reading", reason)
+
+    def test_noisy_reading_fails(self):
+        sim = Sim(self)
+        sim.monitor.avdd = ["2.95", "3.05"] * 10  # In range, but 50 mV RMS
+        verdict, reason, _folder = sim.drive()
+        self.assertEqual(verdict, "FAIL")
+        self.assertIn("CSM0_Mezz0_AVDD V: noise 0.0498 V RMS around the trend, limit 0.02 V", reason)
+
+    def test_warm_up_drift_is_not_noise(self):
+        sim = Sim(self)
+        sim.monitor.temp = [f"{25 + scan:.2f}" for scan in range(20)]  # 19 C rise in one run
         self.assertEqual(sim.drive()[0], "PASS")
-        self.assertTrue(any("no valid reading" in flag for flag in sim.summary()["flags"]))
+        reading = sim.summary()["results"]["monitor_readings"]["CSM0_SCA_Temp C"]
+        self.assertEqual((reading["good_scans"], reading["bad_scans"]), (20, 0))
+        self.assertLess(reading["noise_rms"], 0.01)
 
     def test_too_few_scans_fail(self):
         sim = Sim(self)

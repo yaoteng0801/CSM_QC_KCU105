@@ -4,6 +4,7 @@ from updater_utils import *
 from updater_utils import _LiveMeasurementDriver
 from PyQt5.QtGui import QGuiApplication
 from csv_filename_utils import chamber_output_directory, with_chamber_names
+from lpgbt_calibration import calibration_for_chip
 
 class _CSMLiveWorker(QtCore.QObject):
     data_ready = QtCore.pyqtSignal(dict)
@@ -154,16 +155,57 @@ class _CSMLiveWorker(QtCore.QObject):
             for name, value in fuse_candidates.items()
         )
         if chipid in (None, 0):
-            self.message_out.emit(f'WARNING: CSM{which_csm} lpGBT{lpgbt_addr} CHIPID read failed (RAM {ram_text}; FUSE {fuse_text}); using typical temp fallback')
-        else:
-            self.message_out.emit(f'CSM{which_csm} lpGBT{lpgbt_addr} CHIPID {chipid:08X} (RAM {ram_text}; FUSE {fuse_text}); using typical temp fallback')
-        return None
+            self.message_out.emit(f'WARNING: CSM{which_csm} lpGBT{lpgbt_addr} CHIPID read failed (RAM {ram_text}; FUSE {fuse_text})')
+            return None
+        self.message_out.emit(f'CSM{which_csm} lpGBT{lpgbt_addr} CHIPID {chipid:08X} (RAM {ram_text}; FUSE {fuse_text})')
+        return chipid
 
     def _get_lpgbt_calibration(self, which_csm, lpgbt_addr):
+        """The chip's temperature calibration, looked up once per window (see lpgbt_calibration)."""
         key = (which_csm, lpgbt_addr)
         if key not in self.lpgbt_calibration_cache:
-            self.lpgbt_calibration_cache[key] = self._read_lpgbt_chipid(which_csm, lpgbt_addr)
+            calibration = calibration_for_chip(self._read_lpgbt_chipid(which_csm, lpgbt_addr))
+            self.message_out.emit(f'CSM{which_csm} lpGBT{lpgbt_addr} {calibration.describe()}')
+            self.lpgbt_calibration_cache[key] = calibration
         return self.lpgbt_calibration_cache[key]
+
+    def _read_lpgbt_adc(self, write_lpgbt, which_csm, lpgbt_addr, monitor_index, adcmon):
+        """One conversion of an lpGBT ADC input against VREF/2 at gain x2; return the 10-bit code."""
+        write_lpgbt(self.lpgbt_register.ADCSELECT.address, [monitor_index * 16 + 15])
+        if monitor_index == 14:
+            write_lpgbt(self.lpgbt_register.ADCMON.address, [32])  # reset the temperature sensor
+        write_lpgbt(self.lpgbt_register.ADCMON.address, [adcmon])
+        write_lpgbt(self.lpgbt_register.ADCCONFIG.address, [0 + 4 + 0])
+        write_lpgbt(self.lpgbt_register.ADCCONFIG.address, [128 + 4 + 0])
+        adcvalue = lpgbt_wait_adc_result(
+            self.eth,
+            lpgbt_addr=lpgbt_addr,
+            which_csm=which_csm,
+        )
+        write_lpgbt(self.lpgbt_register.ADCCONFIG.address, [0 + 4 + 0])
+        return adcvalue
+
+    def _estimate_lpgbt_temperature(self, write_lpgbt, which_csm, lpgbt_addr, calibration):
+        """First temperature estimate, with VREF at its 0 degC code, so that VREF can be tuned."""
+        try:
+            write_lpgbt(self.lpgbt_register.VREFCNTR.address, [128])
+            write_lpgbt(self.lpgbt_register.VREFTUNE.address, [calibration.vref_tune(0.0)])
+            code = self._read_lpgbt_adc(write_lpgbt, which_csm, lpgbt_addr, 14, 0)
+        except Exception as e:
+            self.message_out.emit(f'CSM{which_csm} lpGBT{lpgbt_addr} temperature estimate failed: {e}')
+            return
+        finally:
+            # VREFTUNE was changed: make the next step write the tuned value again.
+            self._lpgbt_vref_configured = {
+                key for key in self._lpgbt_vref_configured if key[:2] != (which_csm, lpgbt_addr)
+            }
+        estimate = calibration.uncalibrated_vref_temperature(code)
+        if calibration.set_temperature(estimate):
+            self.message_out.emit(f'CSM{which_csm} lpGBT{lpgbt_addr} first temperature estimate {estimate:.1f} C; '
+                                  f'VREFTUNE {calibration.vref_tune()}')
+        else:
+            self.message_out.emit(f'CSM{which_csm} lpGBT{lpgbt_addr} implausible temperature estimate '
+                                  f'{estimate:.1f} C (ADC {code}); will retry')
 
     def request_stop(self):
         self._stop_requested = True
@@ -249,8 +291,6 @@ class _CSMLiveWorker(QtCore.QObject):
         lpgbt_cell = self.csm_tab.cell_list[which_csm].lpGBT_list[lpgbt_index]
         lpgbt_addr = lpgbt_cell.address
         lpgbt_calibration = self._get_lpgbt_calibration(which_csm, lpgbt_addr)
-        vref_tune = 128 if lpgbt_calibration is None else int(round(lpgbt_calibration['VREF_OFFSET']))
-        vref_tune = max(0, min(255, vref_tune))
 
         def write_lpgbt(reg_addr, value_list):
             reply = lpgbt_config_write(self.eth, reg_addr=reg_addr, value_list=value_list, which_csm=which_csm, lpgbt_addr=lpgbt_addr, verbose=False)
@@ -259,6 +299,11 @@ class _CSMLiveWorker(QtCore.QObject):
                     f'lpGBT{lpgbt_addr} register {reg_addr} write failed: {reply}'
                 )
             return reply
+
+        if lpgbt_calibration is not None and lpgbt_calibration.temperature_c is None:
+            self._estimate_lpgbt_temperature(write_lpgbt, which_csm, lpgbt_addr, lpgbt_calibration)
+        # VREF tuned to 1 V for the chip's latest temperature.
+        vref_tune = 128 if lpgbt_calibration is None else lpgbt_calibration.vref_tune()
 
         vref_key = (which_csm, lpgbt_addr, vref_tune)
         if self._force_reconfigure_each_scan or vref_key not in self._lpgbt_vref_configured:
@@ -290,18 +335,8 @@ class _CSMLiveWorker(QtCore.QObject):
                     self.message_out.emit(str(e))
 
             try:
-                write_lpgbt(self.lpgbt_register.ADCSELECT.address, [monitor_index * 16 + 15])
-                if monitor_index == 14:
-                    write_lpgbt(self.lpgbt_register.ADCMON.address, [32])
-                write_lpgbt(self.lpgbt_register.ADCMON.address, [lpgbt_cell.lpGBT_monitor_ADCmon[j]])
-                write_lpgbt(self.lpgbt_register.ADCCONFIG.address, [0 + 4 + 0])
-                write_lpgbt(self.lpgbt_register.ADCCONFIG.address, [128 + 4 + 0])
-                adcvalue = lpgbt_wait_adc_result(
-                    self.eth,
-                    lpgbt_addr=lpgbt_addr,
-                    which_csm=which_csm,
-                )
-                write_lpgbt(self.lpgbt_register.ADCCONFIG.address, [0 + 4 + 0])
+                adcvalue = self._read_lpgbt_adc(
+                    write_lpgbt, which_csm, lpgbt_addr, monitor_index, lpgbt_cell.lpGBT_monitor_ADCmon[j])
             except Exception as e:
                 self.message_out.emit(str(e))
                 result[label] = np.nan
@@ -315,7 +350,10 @@ class _CSMLiveWorker(QtCore.QObject):
                 display_value = float('nan') if r_kohm <= 0 else 1.0 / (math.log(r_kohm / 1.0) / 3500.0 + 1.0 / 298.15) - 273.15
             elif monitor_index == 14:
                 if lpgbt_calibration is not None:
-                    display_value = adcvalue * lpgbt_calibration['TEMPERATURE_UNCALVREF_SLOPE'] + lpgbt_calibration['TEMPERATURE_UNCALVREF_OFFSET']
+                    # VREF is tuned, so use the calibrated ADC voltage; the result tunes VREF
+                    # for the next scan.
+                    display_value = lpgbt_calibration.temperature(adcvalue)
+                    lpgbt_calibration.set_temperature(display_value)
                 else:
                     voltage = adcvalue / 1024.0
                     display_value = (voltage - 0.448) / 0.00242

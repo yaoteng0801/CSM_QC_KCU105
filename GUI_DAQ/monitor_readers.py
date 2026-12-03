@@ -14,6 +14,7 @@ from TDC_config_low_level_function import (
     lpgbt_read, lpgbt_config_write, LpgbtRegisterMapV1,
 )
 from mezz_monitor_limits import DEFAULT_MONITOR_LIMITS, range_error
+from lpgbt_calibration import calibration_for_chip
 from monitor_display_buffer import MonitorDisplayBuffer
 
 
@@ -286,16 +287,51 @@ class CSMMonitorReader(MonitorReader):
             for name, value in fuse_candidates.items()
         )
         if chipid in (None, 0):
-            self.message_out.emit(f'WARNING: CSM{which_csm} lpGBT{lpgbt_addr} CHIPID read failed (RAM {ram_text}; FUSE {fuse_text}); using typical temp fallback')
-        else:
-            self.message_out.emit(f'CSM{which_csm} lpGBT{lpgbt_addr} CHIPID {chipid:08X} (RAM {ram_text}; FUSE {fuse_text}); using typical temp fallback')
-        return None
+            self.message_out.emit(f'WARNING: CSM{which_csm} lpGBT{lpgbt_addr} CHIPID read failed (RAM {ram_text}; FUSE {fuse_text})')
+            return None
+        self.message_out.emit(f'CSM{which_csm} lpGBT{lpgbt_addr} CHIPID {chipid:08X} (RAM {ram_text}; FUSE {fuse_text})')
+        return chipid
 
     def get_lpgbt_calibration(self, which_csm, lpgbt_addr):
+        """The chip's temperature calibration, looked up once per reader (see lpgbt_calibration)."""
         key = (which_csm, lpgbt_addr)
         if key not in self.lpgbt_calibration_cache:
-            self.lpgbt_calibration_cache[key] = self.read_lpgbt_chipid(which_csm, lpgbt_addr)
+            calibration = calibration_for_chip(self.read_lpgbt_chipid(which_csm, lpgbt_addr))
+            self.message_out.emit(f'CSM{which_csm} lpGBT{lpgbt_addr} {calibration.describe()}')
+            self.lpgbt_calibration_cache[key] = calibration
         return self.lpgbt_calibration_cache[key]
+
+    def read_lpgbt_adc(self, write_lpgbt, monitor_index, adcmon):
+        """One conversion of an lpGBT ADC input against VREF/2 at gain x2; return the 10-bit code."""
+        # set ADCInPSelect to monitor_index and ADCInNSelect to VREF/2
+        write_lpgbt(LpgbtRegisterMapV1.ADCSELECT.address, [monitor_index*16+15])
+        if monitor_index == 14:
+            write_lpgbt(LpgbtRegisterMapV1.ADCMON.address, [32])  # reset the temperature sensor
+        write_lpgbt(LpgbtRegisterMapV1.ADCMON.address, [adcmon])
+        write_lpgbt(LpgbtRegisterMapV1.ADCCONFIG.address, [0+4+0]) #reset start bit
+        write_lpgbt(LpgbtRegisterMapV1.ADCCONFIG.address, [128+4+0])
+        readback=write_lpgbt(LpgbtRegisterMapV1.ADCSTATUSH.address, [0,0])
+        adcbusy = (readback[0]&LpgbtRegisterMapV1.ADCSTATUSH.ADCBUSY.bit_mask)>>LpgbtRegisterMapV1.ADCSTATUSH.ADCBUSY.offset
+        adcdone = (readback[0]&LpgbtRegisterMapV1.ADCSTATUSH.ADCDONE.bit_mask)>>LpgbtRegisterMapV1.ADCSTATUSH.ADCDONE.offset
+        adcvalue= (((readback[0]&LpgbtRegisterMapV1.ADCSTATUSH.ADCVALUE.bit_mask)>>LpgbtRegisterMapV1.ADCSTATUSH.ADCVALUE.offset)<<8)+((readback[1]&LpgbtRegisterMapV1.ADCSTATUSL.ADCVALUE.bit_mask)>>LpgbtRegisterMapV1.ADCSTATUSL.ADCVALUE.offset)
+        self.validate_lpgbt_adc(adcbusy, adcdone, adcvalue)
+        return adcvalue
+
+    def estimate_lpgbt_temperature(self, which_csm, lpgbt_addr, write_lpgbt, calibration):
+        """First temperature estimate, with VREF at its 0 degC code, so that VREF can be tuned."""
+        try:
+            write_lpgbt(LpgbtRegisterMapV1.VREFTUNE.address, [calibration.vref_tune(0.0)])
+            code = self.read_lpgbt_adc(write_lpgbt, 14, 0)
+        except Exception as e:
+            self.message_out.emit(f'CSM{which_csm} lpGBT{lpgbt_addr} temperature estimate failed: {e}')
+            return
+        estimate = calibration.uncalibrated_vref_temperature(code)
+        if calibration.set_temperature(estimate):
+            self.message_out.emit(f'CSM{which_csm} lpGBT{lpgbt_addr} first temperature estimate {estimate:.1f} C; '
+                                  f'VREFTUNE {calibration.vref_tune()}')
+        else:
+            self.message_out.emit(f'CSM{which_csm} lpGBT{lpgbt_addr} implausible temperature estimate '
+                                  f'{estimate:.1f} C (ADC {code}); will retry')
 
     def validate_sca_adc(self, channel, error, value):
         """Optional stricter reply validation used by the debug test."""
@@ -332,15 +368,17 @@ class CSMMonitorReader(MonitorReader):
         for k in range(2):  # lpgbt master and slave
             lpgbt_addr = self.csm_tab.cell_list[i].lpGBT_list[k].address
             lpgbt_calibration = self.get_lpgbt_calibration(i, lpgbt_addr)
-            vref_tune = 128 if lpgbt_calibration is None else int(round(lpgbt_calibration['VREF_OFFSET']))
-            vref_tune = max(0, min(255, vref_tune))
             def write_lpgbt(reg_addr, value_list):
                 return lpgbt_config_write(self.eth, reg_addr=reg_addr, value_list=value_list, which_csm=i, lpgbt_addr=lpgbt_addr, verbose=False)
 
             # enable VREF
             write_lpgbt(LpgbtRegisterMapV1.VREFCNTR.address, [128])
 
-            #set VREF to chip specific tuned value
+            if lpgbt_calibration is not None and lpgbt_calibration.temperature_c is None:
+                self.estimate_lpgbt_temperature(i, lpgbt_addr, write_lpgbt, lpgbt_calibration)
+
+            # tune VREF to 1 V for the chip's latest temperature
+            vref_tune = 128 if lpgbt_calibration is None else lpgbt_calibration.vref_tune()
             write_lpgbt(LpgbtRegisterMapV1.VREFTUNE.address, [vref_tune])
 
             curdac_value = 200
@@ -362,19 +400,8 @@ class CSMMonitorReader(MonitorReader):
                         self.message_out.emit(str(e))
 
                 try:
-                    # set ADCInPSelect to lpGBT_monitor_index[k] and ADCInNSelect to VREF/2
-                    write_lpgbt(LpgbtRegisterMapV1.ADCSELECT.address, [monitor_index*16+15])
-
-                    if monitor_index == 14:
-                        write_lpgbt(LpgbtRegisterMapV1.ADCMON.address, [32])
-                    write_lpgbt(LpgbtRegisterMapV1.ADCMON.address, [self.csm_tab.cell_list[i].lpGBT_list[k].lpGBT_monitor_ADCmon[j]])
-                    write_lpgbt(LpgbtRegisterMapV1.ADCCONFIG.address, [0+4+0]) #reset start bit
-                    write_lpgbt(LpgbtRegisterMapV1.ADCCONFIG.address, [128+4+0])
-                    readback=write_lpgbt(LpgbtRegisterMapV1.ADCSTATUSH.address, [0,0])
-                    adcbusy = (readback[0]&LpgbtRegisterMapV1.ADCSTATUSH.ADCBUSY.bit_mask)>>LpgbtRegisterMapV1.ADCSTATUSH.ADCBUSY.offset
-                    adcdone = (readback[0]&LpgbtRegisterMapV1.ADCSTATUSH.ADCDONE.bit_mask)>>LpgbtRegisterMapV1.ADCSTATUSH.ADCDONE.offset
-                    adcvalue= (((readback[0]&LpgbtRegisterMapV1.ADCSTATUSH.ADCVALUE.bit_mask)>>LpgbtRegisterMapV1.ADCSTATUSH.ADCVALUE.offset)<<8)+((readback[1]&LpgbtRegisterMapV1.ADCSTATUSL.ADCVALUE.bit_mask)>>LpgbtRegisterMapV1.ADCSTATUSL.ADCVALUE.offset)
-                    self.validate_lpgbt_adc(adcbusy, adcdone, adcvalue)
+                    adcvalue = self.read_lpgbt_adc(
+                        write_lpgbt, monitor_index, self.csm_tab.cell_list[i].lpGBT_list[k].lpGBT_monitor_ADCmon[j])
                 except Exception as e:
                     # self.message_out.emit((f'CSM{i} {self.csm_tab.cell_list[i].SCA_temp_label[j]} read back error'));
                     self.message_out.emit(str(e))
@@ -390,7 +417,10 @@ class CSMMonitorReader(MonitorReader):
                         display_value = float("nan") if r_kohm <= 0 else 1.0/(math.log(r_kohm/1.0)/3500.0+1.0/298.15)-273.15
                     elif monitor_index == 14:
                         if lpgbt_calibration is not None:
-                            display_value = adcvalue*lpgbt_calibration['TEMPERATURE_UNCALVREF_SLOPE']+lpgbt_calibration['TEMPERATURE_UNCALVREF_OFFSET']
+                            # VREF is tuned, so use the calibrated ADC voltage; the result tunes
+                            # VREF for the next scan.
+                            display_value = lpgbt_calibration.temperature(adcvalue)
+                            lpgbt_calibration.set_temperature(display_value)
                         else:
                             voltage = adcvalue/1024.0
                             display_value = (voltage-0.448)/0.00242

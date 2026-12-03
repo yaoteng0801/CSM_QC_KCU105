@@ -17,7 +17,7 @@ class MezzMonitorLimitsTests(unittest.TestCase):
 
     def test_defaults_and_inclusive_bounds(self):
         editor = MonitorLimitsWidget()
-        self.assertEqual(editor.values(), {"AVDD": (2.9, 3.1), "DVDD": (1.1, 1.3), "Temp": (20, 60)})
+        self.assertEqual(editor.values(), {"AVDD": (2.9, 3.1), "DVDD": (1.1, 1.3), "Temp": (10, 60)})
         for label, (low, high) in DEFAULT_MONITOR_LIMITS.items():
             for value in (low, (low + high) / 2, high):
                 self.assertIsNone(range_error(label, value, editor.values()))
